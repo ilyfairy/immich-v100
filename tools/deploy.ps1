@@ -1,41 +1,17 @@
-# Deploy the Immich V100 service (an Immich ML front on :3003) to -Dest and move Immich ML behind it (127.0.0.1:3004).
-# Run as Administrator after build.cmd. -Dest defaults to $env:IV100_DEST, -ImmichMl to $env:IV100_IMMICH_ML.
-# -ImmichMl is an Immich ML that runs natively on this Windows machine, laid out like this:
-#   <ImmichMl>\start.cmd               sets the environment (one line starts with: set "PYTHONPATH) and starts the
-#                                      service (a line containing run.py); the scheduled task -ImmichTask runs it
-#   <ImmichMl>\machine-learning\.venv  its Python environment (numpy's OpenBLAS is copied from there)
-# The script edits that start.cmd once: IMMICH_HOST / IMMICH_PORT after the PYTHONPATH line, a restart loop around
-# the run.py line. With another layout it stops before changing anything; make those two edits by hand then.
-param([string]$Dest = $env:IV100_DEST, [string]$ImmichMl = $env:IV100_IMMICH_ML, [string]$ImmichTask = 'Immich ML', [int]$Precision = 0, [int]$Workers = 2)
+# Deploy the Immich V100 service (an Immich ML front on :3003) to -Dest as the scheduled task "Immich V100".
+# Run as Administrator after build.cmd. Requests it does not answer itself go to -Upstream: the Immich ML that Immich
+# already uses (for example the one on the Immich server, http://<host>:3003). Point Immich's machine learning URL at
+# this service afterwards.
+# -ImmichMl: an Immich ML installation on this machine (it does not need to run); numpy's OpenBLAS is copied from its
+# environment (<ImmichMl>\machine-learning\.venv), so OCR crops and face alignment round exactly like Immich.
+# Defaults: -Dest $env:IV100_DEST, -ImmichMl $env:IV100_IMMICH_ML, -Upstream $env:IV100_UPSTREAM.
+param([string]$Dest = $env:IV100_DEST, [string]$ImmichMl = $env:IV100_IMMICH_ML, [string]$Upstream = $env:IV100_UPSTREAM,
+      [int]$Precision = 0, [int]$Workers = 2)
 $ErrorActionPreference = 'Stop'
 if (-not $Dest) { throw 'deploy.ps1: pass -Dest or set IV100_DEST (service directory)' }
 if (-not $ImmichMl) { throw 'deploy.ps1: pass -ImmichMl or set IV100_IMMICH_ML (Immich ML installation)' }
+if (-not $Upstream) { throw 'deploy.ps1: pass -Upstream or set IV100_UPSTREAM (the Immich ML to forward to, e.g. http://<immich-server>:3003)' }
 $repo = Split-Path -Parent $PSScriptRoot
-
-# Immich ML moves to 127.0.0.1:3004 (its start.cmd gets IMMICH_HOST/IMMICH_PORT; idempotent)
-$imm = "$ImmichMl\start.cmd"
-$t = Get-Content $imm
-$launch = $t | Where-Object { $_ -like '*run.py*' } | Select-Object -First 1
-if (-not ($t -match 'IMMICH_PORT')) {
-  $anchor = $t | Where-Object { $_ -like 'set "PYTHONPATH*' } | Select-Object -First 1
-  if (-not $anchor -or -not $launch) { throw ('deploy.ps1: ' + $imm + ' is not laid out as this script expects (see the comment at the top of deploy.ps1): nothing was changed') }
-  $i = [array]::IndexOf($t, $anchor)
-  $t = $t[0..$i] + "rem Behind the Immich V100 service ($Dest) which owns :3003" + 'set "IMMICH_HOST=127.0.0.1"' + 'set "IMMICH_PORT=3004"' + $t[($i + 1)..($t.Length - 1)]
-  Set-Content -Encoding ASCII $imm $t
-  Stop-ScheduledTask $ImmichTask -ErrorAction SilentlyContinue
-  Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object CommandLine -like "*$ImmichMl*" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-  Start-ScheduledTask $ImmichTask
-}
-# Immich ML exits after MACHINE_LEARNING_MODEL_TTL idle seconds to free memory (upstream relies on gunicorn to
-# restart the worker); with the single uvicorn process on Windows start.cmd must restart it (idempotent)
-$t = Get-Content $imm
-if (-not ($t -contains ':run')) {
-  $i = [array]::IndexOf($t, $launch)
-  if ($i -lt 1) { throw ('deploy.ps1: no line starting run.py in ' + $imm + ' (see the comment at the top of this script)') }
-  $t = $t[0..($i - 1)] + 'rem restart loop: the service exits by design after idling (frees VRAM) or on a crash' + ':run' + $t[$i] + 'ping -n 3 127.0.0.1 >nul' + 'goto run'
-  Set-Content -Encoding ASCII $imm $t
-  if (-not (Get-NetTCPConnection -State Listen -LocalPort 3004 -ErrorAction SilentlyContinue)) { Start-ScheduledTask $ImmichTask }
-}
 
 # stop the running service so its DLLs can be replaced
 Stop-ScheduledTask 'Immich V100' -ErrorAction SilentlyContinue
@@ -66,7 +42,7 @@ Set-Content -Encoding ASCII "$Dest\start.cmd" @"
 rem Immich V100 service (Immich ML front on :3003: OCR, CLIP and faces on the V100, the rest proxied) - started by the "Immich V100" scheduled task
 set "IV100_PRECISION=$Precision"
 set "IV100_WORKERS=$Workers"
-set "IV100_UPSTREAM=http://127.0.0.1:3004"
+set "IV100_UPSTREAM=$Upstream"
 cd /d "$Dest"
 :run
 "$Dest\.venv\Scripts\python.exe" "$Dest\app.py" >> "$Dest\logs\immich-v100.log" 2>&1

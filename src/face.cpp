@@ -171,8 +171,12 @@ bool Face::run_encoded(const uint8_t* data, size_t size, float min_score, bool r
     sent = done;
   };
   rgb_on_device_ = false;
-  if (!pil::decode_jpeg(data, size, alloc, w, h, [&](int done) { if (!h) return; rows(done); })) return false;
-  rgb_on_device_ = sent == h;
+  if (pil::is_png(data, size)) {
+    if (!pil::decode_png(data, size, alloc, w, h)) return false;  // run_rgb uploads it
+  } else {
+    if (!pil::decode_jpeg(data, size, alloc, w, h, [&](int done) { if (!h) return; rows(done); })) return false;
+    rgb_on_device_ = sent == h;
+  }
   if (t) t->decode = ms_since(t0);
   if (ow) *ow = w;
   if (oh) *oh = h;

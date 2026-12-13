@@ -566,9 +566,19 @@ OcrResult Ocr::run_encoded(const uint8_t* data, size_t size, const Request& req)
   if (opt_.engine == 2 && size > 3 && data[0] == 0xFF && data[1] == 0xD8 && !std::getenv("IV100_CV_DECODE")) {
     int w = 0, ht = 0;
     // a JPEG Pillow would decode differently or not at all (CMYK, truncated, ...) is not decoded another way here
-    if (!decode_jpeg(data, size, w, ht)) throw std::runtime_error("JPEG not handled (colour space, size or damaged data): left to Immich ML");
+    if (!decode_jpeg(data, size, w, ht)) throw NotHandled("JPEG not handled (colour space, size or damaged data): left to Immich ML");
     double td = ms_since(t0);
     OcrResult r = run_rgb(static_cast<const uint8_t*>(h_rgb_.p), w, ht, req);
+    r.t_decode = td;
+    return r;
+  }
+  if (pil::is_png(data, size)) {  // the same decoding as CLIP and faces (see pil::decode_png)
+    std::vector<uint8_t> rgb;
+    int w = 0, ht = 0;
+    if (!pil::decode_png(data, size, [&](size_t n) { rgb.resize(n); return rgb.data(); }, w, ht))
+      throw NotHandled("PNG not handled (16-bit grayscale, animated, size or damaged data): left to Immich ML");
+    double td = ms_since(t0);
+    OcrResult r = run_rgb(rgb.data(), w, ht, req);
     r.t_decode = td;
     return r;
   }

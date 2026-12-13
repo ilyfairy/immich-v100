@@ -1,5 +1,5 @@
 // face <models_dir> <image dir> <out.json> [--min-score S] [--repeat N] [--no-rec]
-// Face detection + recognition of every JPEG in the directory (sorted by name), written in the format of
+// Face detection + recognition of every JPEG and PNG in the directory (sorted by name), written in the format of
 // tools/face_reference.py: {"images": {name: {"faces": [{"box", "score", "landmarks", "embedding"}], "width", "height"}}},
 // plus timings.
 #include <algorithm>
@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     for (auto& e : fs::directory_iterator(argv[2])) {
       std::string x = e.path().extension().string();
       std::transform(x.begin(), x.end(), x.begin(), ::tolower);
-      if (x == ".jpg" || x == ".jpeg") files.push_back(e.path());
+      if (x == ".jpg" || x == ".jpeg" || x == ".png") files.push_back(e.path());
     }
     std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) { return a.filename().string() < b.filename().string(); });
     auto t0 = std::chrono::steady_clock::now();

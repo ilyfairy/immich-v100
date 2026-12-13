@@ -3,9 +3,10 @@ recognition (antelopev2) on immich_v100.dll, everything else proxied to Immich M
 
 Listens where Immich expects its ML service (default 0.0.0.0:3003). In a /predict request, an "ocr" entry using
 PP-OCRv6_medium, a "clip" visual entry using nllb-clip-large-siglip__v1 and a "facial-recognition" entry (detection +
-recognition) using antelopev2 (JPEG images) are answered by immich_v100.dll; other entries (text queries, other models)
-are forwarded unchanged to the upstream Immich ML (IV100_UPSTREAM, default http://127.0.0.1:3004), and mixed requests
-are split and merged. Inputs the GPU path does not handle and failures fall back to the upstream.
+recognition) using antelopev2 (JPEG and PNG images) are answered by immich_v100.dll; other entries (text queries, other
+models) are forwarded unchanged to the upstream Immich ML (IV100_UPSTREAM, required: the Immich ML Immich uses), and mixed
+requests are split and merged. A task whose image the GPU path does not handle (a format Pillow decodes differently,
+see the README) goes to the upstream on its own; failures send the whole request there.
 
 Environment: IV100_PRECISION 0 exact (default) / 1 balanced (FP16 recognition) / 2 fast, IV100_WORKERS (OCR handles,
 0 = proxy OCR too), IV100_CLIP_WORKERS (CLIP handles, 0 = proxy CLIP too; default 1 if models/clipv.json exists: the GPU is the limit, a
@@ -33,7 +34,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 ROOT = Path(__file__).resolve().parent
-UPSTREAM = os.environ.get("IV100_UPSTREAM", "http://127.0.0.1:3004")
+UPSTREAM = os.environ.get("IV100_UPSTREAM", "").rstrip("/")
 PRECISION = int(os.environ.get("IV100_PRECISION", "0"))
 WORKERS = int(os.environ.get("IV100_WORKERS", "2"))
 MODEL = "PP-OCRv6_medium"
@@ -49,6 +50,8 @@ log = logging.getLogger("immich-v100")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per proxied request otherwise
 
+if not UPSTREAM:
+    raise SystemExit("IV100_UPSTREAM is not set: point it at the Immich ML that answers everything else (e.g. http://<immich-server>:3003)")
 if not (ROOT / "bin" / "immich_v100.dll").exists():
     raise SystemExit(f"{ROOT / 'bin' / 'immich_v100.dll'} not found: run this file from a deployed service directory (see the README)")
 if not CUDA_ROOT or not (Path(CUDA_ROOT) / "bin").is_dir():
@@ -86,7 +89,8 @@ face_handles: "queue.Queue[int]" = queue.Queue()
 client: httpx.AsyncClient
 
 
-def run_ocr(data: bytes, max_res: int, det_min: float, rec_min: float) -> bytes:
+def run_ocr(data: bytes, max_res: int, det_min: float, rec_min: float):
+    """Immich ML's JSON for the OCR entry, or None if the image is not handled here."""
     h = handles.get()
     try:
         out = ctypes.c_void_p()
@@ -96,6 +100,8 @@ def run_ocr(data: bytes, max_res: int, det_min: float, rec_min: float) -> bytes:
             payload = ctypes.string_at(out.value, n.value)
         finally:
             lib.iv100_free(out)
+        if rc == 1:
+            return None
         if rc:
             raise RuntimeError(payload.decode("utf-8", "replace"))
         return payload
@@ -246,11 +252,11 @@ async def predict(request: Request):
     async def none():
         return None
 
-    async def remote():
-        if not others:
+    async def remote(part):
+        if not part:
             return None
         files = {"image": (getattr(image, "filename", None) or "image", data, getattr(image, "content_type", None) or "application/octet-stream")}
-        r = await upstream(data={"entries": json.dumps(others)}, files=files)
+        r = await upstream(data={"entries": json.dumps(part)}, files=files)
         r.raise_for_status()
         return r.json()
 
@@ -259,13 +265,15 @@ async def predict(request: Request):
         ocr_json, clip_res, face_res, remote_json = await asyncio.gather(
             asyncio.to_thread(run_ocr, data, max_res, det_min, rec_min) if local_ocr else none(),
             asyncio.to_thread(run_clip, data) if local_clip else none(),
-            asyncio.to_thread(run_face, data, face_min) if local_face else none(), remote())
+            asyncio.to_thread(run_face, data, face_min) if local_face else none(), remote(others))
+        # a format the GPU path does not reproduce exactly: only that task goes to Immich ML
+        left = {k: entries[k] for k, local, res in (("ocr", local_ocr, ocr_json), ("clip", local_clip, clip_res),
+                                                    ("facial-recognition", local_face, face_res)) if local and res is None}
+        left_json = await remote(left)
     except Exception as e:  # undecodable image, upstream error, ...: let Immich ML answer the whole request
         log.warning(f"split request failed ({type(e).__name__}: {e}); forwarding it to upstream")
         return await proxy(body, content_type)
-    if (local_clip and clip_res is None) or (local_face and face_res is None):  # a format the GPU path does not reproduce exactly
-        return await proxy(body, content_type)
-    if ocr_json is not None and clip_res is None and face_res is None and remote_json is None:
+    if ocr_json is not None and clip_res is None and face_res is None and remote_json is None and left_json is None:
         log.debug(f"ocr {len(data) / 1e3:.0f} kB in {(time.perf_counter() - t) * 1e3:.0f} ms")
         return Response(content=ocr_json, media_type="application/json")
     merged = json.loads(ocr_json) if ocr_json is not None else {}
@@ -277,8 +285,9 @@ async def predict(request: Request):
         merged["facial-recognition"] = face_res[0]
         merged.setdefault("imageHeight", face_res[2])
         merged.setdefault("imageWidth", face_res[1])
-    if remote_json is not None:
-        merged.update({k: v for k, v in remote_json.items() if k not in merged or k not in ("imageHeight", "imageWidth")})
+    for part in (remote_json, left_json):
+        if part is not None:
+            merged.update({k: v for k, v in part.items() if k not in merged or k not in ("imageHeight", "imageWidth")})
     # orjson like Immich ML: numpy float32 scalars (face boxes / scores) as float32
     return Response(content=orjson.dumps(merged, option=orjson.OPT_SERIALIZE_NUMPY), media_type="application/json")
 

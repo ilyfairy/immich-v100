@@ -2,15 +2,15 @@
 
 为 [Immich](https://immich.app) 的机器学习服务（Immich ML）在 NVIDIA Tesla V100 上手写的推理加速前端。
 
-它监听 Immich ML 原来的端口，自己处理下表中的任务，其余请求（其他模型、文本查询等）原样转发给背后的 Immich ML。Immich 服务器端什么都不用改，只要把机器学习地址指向它。
+它提供和 Immich ML 一样的 HTTP 接口，自己处理下表中的任务，其余请求（其他模型、文本查询等）原样转发给原来的 Immich ML（比如 Immich 服务器自带的）。Immich 这边只要把机器学习地址指向它。
 
 | 任务 | 模型 | 输入 |
 |---|---|---|
 | OCR（文字检测 + 识别） | PP-OCRv6_medium | 任意图片格式 |
-| 智能搜索图片向量（CLIP 视觉） | nllb-clip-large-siglip__v1 | JPEG（其他格式转发给 Immich ML） |
-| 人脸检测 + 人脸特征 | antelopev2 | JPEG（其他格式转发给 Immich ML） |
+| 智能搜索图片向量（CLIP 视觉） | nllb-clip-large-siglip__v1 | JPEG、PNG（其他格式转发给 Immich ML） |
+| 人脸检测 + 人脸特征 | antelopev2 | JPEG、PNG（其他格式转发给 Immich ML） |
 
-三项任务都不处理 CMYK、损坏或截断的 JPEG：这类图片 Pillow 的解码结果与本项目的解码器不同，或者直接报错，所以整个请求转发给 Immich ML。
+三项任务都不处理 CMYK、损坏或截断的 JPEG，以及 16 位灰度和动画 PNG：这类图片 Pillow 的解码结果与本项目的解码器不同，或者直接报错（16 位灰度 PNG 在 Pillow 里几乎变成全白），所以交给 Immich ML。一个请求里只有处理不了的那项转发，其余照常在本服务完成。
 
 ## 性能
 
@@ -118,17 +118,19 @@ immich-v100 的显存不随并发增加，因为所有请求共用同一组引�
   - OpenCV 4.14 Windows 预编译包 → `third_party/opencv/`。
   - NASM 2.16.03 → `third_party/nasm-2.16.03/`，然后用 `tools/build_libjpeg_turbo.cmd` 编出静态库 `third_party/libjpeg-turbo/`。
 - Python 3.13（推荐用 [uv](https://docs.astral.sh/uv/) 管理），仓库根目录建 `.venv`，装 `cmake ninja numpy onnx onnxruntime pillow httpx`。
-- 一个可用的 Immich ML：
+- 本机一份 Immich ML 的安装（不需要运行它）：
   - 模型从它的缓存目录导出。
   - 生成参考答案时要调用它自己的代码。
-  - 部署脚本 `tools/deploy.ps1` 面向原生运行在本机 Windows 上、由 `start.cmd` 启动并注册成计划任务的 Immich ML；它需要的目录布局写在脚本开头的注释里，布局不符时脚本会直接报错，不做任何修改。
+  - 部署时从它的 Python 环境复制 numpy 自带的 OpenBLAS。
+- 一个在运行的 Immich ML 接收转发，一般就是 Immich 服务器自带的那个。
 
 ## 编译和部署
 
 ```bat
-rem 1. 告诉工具 Immich ML 装在哪（模型缓存、参考答案、OpenBLAS 都从这里取）
+rem 1. 告诉工具 Immich ML 装在哪（模型缓存、参考答案、OpenBLAS 都从这里取）、服务装到哪、其余请求转发给谁
 setx IV100_IMMICH_ML D:\path\to\immich-ml
 setx IV100_DEST D:\path\to\immich-v100-service
+setx IV100_UPSTREAM http://<Immich 服务器>:3003
 
 rem 2. 导出模型：models\{det,rec}.{json,bin} + rec_charset.json（OCR）、clipv.*（CLIP）、facedet.* / facerec.*（人脸）
 .venv\Scripts\python.exe tools\export.py
@@ -138,11 +140,13 @@ rem 2. 导出模型：models\{det,rec}.{json,bin} + rec_charset.json（OCR）、
 rem 3. 编译（Release，Ninja）
 build.cmd
 
-rem 4. 部署为服务（管理员）：Immich ML 改到 127.0.0.1:3004，本服务占用 :3003，计划任务 "Immich V100" 开机启动
+rem 4. 部署为服务（管理员）：本服务占用 :3003，计划任务 "Immich V100" 开机启动
 powershell -ExecutionPolicy Bypass -File tools\deploy.ps1
 ```
 
-如果 Immich ML 跑在别处（比如 Docker），部署脚本不适用，需要手动摆出服务目录：
+最后在 Immich 的管理设置里，把机器学习地址改成本服务（`http://<本机>:3003`）。
+
+不用部署脚本的话，手动摆出服务目录：
 
 ```
 <服务目录>\app.py     service\app.py
@@ -152,7 +156,7 @@ powershell -ExecutionPolicy Bypass -File tools\deploy.ps1
 
 1. 给服务建一个 Python 环境，装 `fastapi uvicorn httpx python-multipart numpy orjson`。
 2. 设置 `IV100_UPSTREAM` 指向原来的 Immich ML，运行 `python app.py`。
-3. 在 Immich 服务器端把机器学习地址改成本服务。
+3. 在 Immich 的管理设置里把机器学习地址改成本服务。
 
 numpy 的 OpenBLAS 要取自和 Immich ML 相同版本的 numpy，否则 OCR 裁剪和人脸对齐不保证与 Immich 逐位一致。导出模型和生成参考答案仍然需要能访问 Immich ML 的模型缓存和 Python 环境。
 
@@ -163,7 +167,7 @@ numpy 的 OpenBLAS 要取自和 Immich ML 相同版本的 numpy，否则 OCR 裁
 | 变量 | 作用 | 默认 |
 |---|---|---|
 | `IV100_HOST` / `IV100_PORT` | 服务监听地址 | `0.0.0.0` / `3003` |
-| `IV100_UPSTREAM` | 转发目标（Immich ML） | `http://127.0.0.1:3004` |
+| `IV100_UPSTREAM` | 转发目标：原来的 Immich ML（比如 Immich 服务器自带的），必填 | — |
 | `IV100_WORKERS` | 服务的 OCR 句柄数（并发请求数），0 = 转发给 Immich ML。共用一组引擎，2 个基本跑满 GPU | 2 |
 | `IV100_PRECISION` | OCR：0 = 精确（默认，FP32 精度）；1 = 识别用 FP16；2 = 全 FP16 | 0 |
 | `IV100_CLIP_WORKERS` | CLIP 句柄数，0 = 转发给 Immich ML。瓶颈在 GPU，第二个句柄只多 6% 吞吐 | 导出了模型就是 1 |
@@ -198,9 +202,11 @@ testdata/     测试图片和参考答案（不入库）
 
 CLIP：用 Immich ML 的 Python 环境运行 `tools/clip_reference.py testdata\<集合名> testdata\ref\clip_<集合名>.npz` 生成参考向量，再运行 `run.cmd clip models testdata\<集合名> out\clip` 和 `tools/clip_compare.py out\clip testdata\ref\clip_<集合名>.npz` 对比。
 
-人脸：`tools/face_reference.py testdata\<集合名> testdata\ref\faces_<集合名>.json` 记录正在运行的 Immich ML 返回的人脸结果，再运行 `run.cmd face models testdata\<集合名> out\faces.json` 和 `tools/face_compare.py out\faces.json testdata\ref\faces_<集合名>.json` 对比。
+人脸：`tools/face_reference.py testdata\<集合名> testdata\ref\faces_<集合名>.json [Immich ML 地址]` 记录正在运行的 Immich ML 返回的人脸结果（地址默认 `http://127.0.0.1:3004`），再运行 `run.cmd face models testdata\<集合名> out\faces.json` 和 `tools/face_compare.py out\faces.json testdata\ref\faces_<集合名>.json` 对比。
 
-服务部署后，用 `tools/http_check.py` 通过 HTTP 对比两边。
+服务部署后，用 `tools/http_check.py <图片目录> --immich <Immich ML 地址>` 通过 HTTP 对比两边（地址默认 `http://127.0.0.1:3004`）。
+
+这两项对比的是正在运行的 Immich ML：要逐位一致，它得和生成参考答案时一样在 GPU 上运行。跑在 CPU 上的 Immich ML 本身就和 GPU 版有细微差别（OCR 个别空格、字符或分行不同），不适合做逐位对比。
 
 ## 局限
 

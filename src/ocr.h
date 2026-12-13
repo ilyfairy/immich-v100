@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,6 +52,11 @@ struct OcrOptions {
   // engine 2 with GPU crops and the shared stream: recognition padding skip - the backbone of each run is computed on
   // the narrowed width only (see narrow_width in ocr.cpp; results bit-identical). IV100_PADSKIP=0 turns it off.
   bool pad_skip = true;
+};
+
+// An image left to Immich ML: Pillow would decode it differently or not at all (see pil::decode_jpeg / decode_png).
+struct NotHandled : std::runtime_error {
+  using std::runtime_error::runtime_error;
 };
 
 class Ocr {

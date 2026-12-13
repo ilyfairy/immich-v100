@@ -1,5 +1,5 @@
 // clip <models_dir> <image dir> <out_prefix> [--repeat N]
-// CLIP visual embeddings of every JPEG in the directory (sorted by name): <out_prefix>.npy [n, 1152] float32,
+// CLIP visual embeddings of every JPEG and PNG in the directory (sorted by name): <out_prefix>.npy [n, 1152] float32,
 // <out_prefix>.txt (file names), <out_prefix>_in0.npy (preprocessed input of the first image, NHWC), timings.
 // Images the GPU path does not handle (left to Immich ML by the service) keep an all-zero row.
 #include <algorithm>
@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
     for (auto& e : fs::directory_iterator(argv[2])) {
       std::string x = e.path().extension().string();
       std::transform(x.begin(), x.end(), x.begin(), ::tolower);
-      if (x == ".jpg" || x == ".jpeg") files.push_back(e.path());
+      if (x == ".jpg" || x == ".jpeg" || x == ".png") files.push_back(e.path());
     }
     std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) { return a.filename().string() < b.filename().string(); });
     if (const fs::path dir = fs::path(argv[3]).parent_path(); !dir.empty()) fs::create_directories(dir);

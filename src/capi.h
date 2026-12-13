@@ -15,7 +15,8 @@
 IV100_API void* iv100_create(const char* models_dir, int precision, char* err, int err_len);
 // Runs OCR on encoded image bytes. Writes a malloc'ed UTF-8 JSON string in Immich ML's /predict format:
 //   {"ocr": {"box": [...], "boxScore": [...], "text": [...], "textScore": [...]}, "imageHeight": h, "imageWidth": w}
-// Returns 0 on success; on failure returns non-zero and *out_json holds an error message. Free with iv100_free.
+// Returns 0 on success, 1 if the image is not handled here (a JPEG or PNG Pillow decodes differently or not at all:
+// let Immich ML do it), 2 on error; for 1 and 2 *out_json holds the message. Free with iv100_free.
 IV100_API int iv100_run(void* handle, const uint8_t* data, size_t size, int max_resolution, float det_min_score,
                         float rec_min_score, char** out_json, size_t* out_len);
 IV100_API void iv100_free(char* p);
@@ -27,8 +28,8 @@ IV100_API const char* iv100_solver(void);
 // ---- CLIP visual encoder (models/clipv.*, tools/export_clip.py) ----
 IV100_API void* iv100_clip_create(const char* models_dir, char* err, int err_len);
 // Encoded image bytes -> out[1152] (L2-normalised, as Immich's clip visual embedding) and the image size.
-// Returns 0 on success, 1 if the input is not handled here (not a YCbCr / grayscale / RGB JPEG: let Immich ML do it),
-// 2 on error (message in err). One call at a time per handle.
+// Returns 0 on success, 1 if the input is not handled here (neither a YCbCr / grayscale / RGB JPEG nor a PNG
+// pil::decode_png takes: let Immich ML do it), 2 on error (message in err). One call at a time per handle.
 IV100_API int iv100_clip_run(void* handle, const uint8_t* data, size_t size, float* out, int* width, int* height, char* err,
                              int err_len);
 IV100_API void iv100_clip_destroy(void* handle);
@@ -38,8 +39,8 @@ IV100_API void iv100_clip_destroy(void* handle);
 IV100_API void* iv100_face_create(const char* models_dir, char* err, int err_len);
 // Encoded image bytes -> *n faces (detection score >= min_score, after NMS, Immich's order) as a malloc'ed array of
 // n * IV100_FACE_RECORD floats (free with iv100_free; NULL when n == 0); embeddings are zero when recognize == 0.
-// Returns 0 on success, 1 if the input is not handled here (not a YCbCr / grayscale / RGB JPEG: let Immich ML do it),
-// 2 on error (message in err). One call at a time per handle.
+// Returns 0 on success, 1 if the input is not handled here (neither a YCbCr / grayscale / RGB JPEG nor a PNG
+// pil::decode_png takes: let Immich ML do it), 2 on error (message in err). One call at a time per handle.
 IV100_API int iv100_face_run(void* handle, const uint8_t* data, size_t size, float min_score, int recognize, float** out, int* n, int* width,
                              int* height, char* err, int err_len);
 IV100_API void iv100_face_destroy(void* handle);

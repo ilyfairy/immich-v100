@@ -37,4 +37,15 @@ void rotate90(const uint8_t* src, int w, int h, std::vector<uint8_t>& dst);
 bool decode_jpeg(const uint8_t* data, size_t size, const std::function<uint8_t*(size_t)>& alloc, int& w, int& h,
                  const std::function<void(int)>& rows_done = nullptr);
 
+// True if the data starts with the PNG signature.
+bool is_png(const uint8_t* data, size_t size);
+
+// Image.open(png) + load() + convert("RGB") for the PNGs on which Pillow and OpenCV give the same pixels: every
+// colour type up to 8 bits per sample, 16-bit RGB, RGBA and grayscale + alpha (Pillow keeps the high byte of each
+// sample, as OpenCV does), interlaced or not. Decoded with OpenCV, packed RGB rows written to alloc(w * h * 3).
+// false for 16-bit grayscale (Pillow clips the samples to 255, a nearly white image), animated PNGs (the frame Pillow
+// shows first is not always the one OpenCV decodes), more pixels than Pillow's decompression bomb limit, and data
+// that is not a PNG or that OpenCV cannot decode: callers leave those images to Immich ML.
+bool decode_png(const uint8_t* data, size_t size, const std::function<uint8_t*(size_t)>& alloc, int& w, int& h);
+
 }  // namespace pil

@@ -4,7 +4,13 @@
 #include <cmath>
 #include <csetjmp>
 #include <cstdio>
+#include <climits>
+#include <cstring>
 #include <exception>
+
+#include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include "jpeglib.h"
 #include "jerror.h"
@@ -339,6 +345,41 @@ bool decode_jpeg(const uint8_t* data, size_t size, const std::function<uint8_t*(
   const bool ok = decode(data, size, safe_alloc, safe_rows, w, h);
   if (thrown) std::rethrow_exception(thrown);
   return ok;
+}
+
+namespace {
+uint32_t be32(const uint8_t* p) { return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3]; }
+}  // namespace
+
+bool is_png(const uint8_t* data, size_t size) {
+  static const uint8_t kSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+  return size >= 8 && std::memcmp(data, kSignature, 8) == 0;
+}
+
+bool decode_png(const uint8_t* data, size_t size, const std::function<uint8_t*(size_t)>& alloc, int& w, int& h) {
+  // IHDR comes first: length 13, "IHDR", width, height, bit depth, colour type, ...
+  if (!is_png(data, size) || size < 33 || size > INT_MAX || be32(data + 8) != 13 || std::memcmp(data + 12, "IHDR", 4) != 0) return false;
+  const uint64_t iw = be32(data + 16), ih = be32(data + 20);
+  const int depth = data[24], colour = data[25];
+  if (iw == 0 || ih == 0 || iw * ih > kMaxPixels || (depth == 16 && colour == 0)) return false;
+  // the chunks before the image data: an acTL there makes it an animated PNG
+  for (size_t p = 8; p + 8 <= size;) {
+    if (std::memcmp(data + p + 4, "IDAT", 4) == 0) break;
+    if (std::memcmp(data + p + 4, "acTL", 4) == 0) return false;
+    const size_t len = be32(data + p);
+    if (len > size - p - 8 || size - p - 8 - len < 4) return false;  // chunk (and its CRC) runs past the end
+    p += 12 + len;
+  }
+  cv::Mat buf(1, static_cast<int>(size), CV_8U, const_cast<uint8_t*>(data));
+  cv::Mat bgr = cv::imdecode(buf, cv::IMREAD_COLOR | cv::IMREAD_IGNORE_ORIENTATION);  // PIL ignores EXIF too
+  if (bgr.empty() || bgr.type() != CV_8UC3 || static_cast<uint64_t>(bgr.cols) != iw || static_cast<uint64_t>(bgr.rows) != ih) return false;
+  w = bgr.cols;
+  h = bgr.rows;
+  uint8_t* out = alloc(static_cast<size_t>(w) * h * 3);
+  if (!out) return false;
+  cv::Mat rgb(h, w, CV_8UC3, out);
+  cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);
+  return true;
 }
 
 }  // namespace pil

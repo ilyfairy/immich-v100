@@ -49,9 +49,12 @@ IV100_API int iv100_run(void* handle, const uint8_t* data, size_t size, int max_
     j["imageWidth"] = r.width;
     *out_json = dup(j.dump(), out_len);
     return 0;
-  } catch (const std::exception& e) {
+  } catch (const iv100::NotHandled& e) {
     *out_json = dup(e.what(), out_len);
     return 1;
+  } catch (const std::exception& e) {
+    *out_json = dup(e.what(), out_len);
+    return 2;
   }
 }
 
