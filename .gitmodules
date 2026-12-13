@@ -1,0 +1,7 @@
+[submodule "third_party/libjpeg-turbo-src"]
+	path = third_party/libjpeg-turbo-src
+	url = https://github.com/libjpeg-turbo/libjpeg-turbo.git
+[submodule "third_party/nlohmann-json"]
+	path = third_party/nlohmann-json
+	url = https://github.com/nlohmann/json.git
+	shallow = true

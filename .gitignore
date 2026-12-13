@@ -1,0 +1,15 @@
+/build/
+# scratch: test scripts, logs, profiles, dumps
+/.tmp/
+/.venv/
+/third_party/cudnn/
+/models/
+/testdata/
+/out/
+*.pyc
+__pycache__/
+/third_party/opencv/
+/third_party/libjpeg-turbo/
+/third_party/libjpeg-turbo-build/
+/third_party/nasm-*/
+/third_party/ljt-*.log
