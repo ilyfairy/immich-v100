@@ -83,9 +83,10 @@ class Engine2 : public IEngine {
   void set_split_k(bool on);
   // Linear layers (MatMul of an activation [.., K] by a weight [K, N]) on the tensor-core GEMM with fused epilogues
   // (bias, activation, residual add) instead of cuBLAS FP32. Before prepare().
-  void set_gemm_tc(bool on);
-  // Before prepare(): precision tier of those linear layers (cg::Tc2Config::prec; 0 = FP32-accurate). Tiers 1-3 change
-  // results; only for models validated with them (the CLIP visual encoder).
+  // parallel selects packed SigLIP tiles for overlapping inference streams.
+  void set_gemm_tc(bool on, bool parallel = false);
+  // Before prepare(): tiers 0-3 match cg::Tc2Config::prec. Tier 4 packs linear and attention inputs in FP16.
+  // Use nonzero tiers only for models validated with them (the CLIP visual encoder).
   void set_gemm_prec(int prec);
   // After prepare(): free the fp32 device copies of weights this plan only reads through their tensor-core split
   // (shared model data; a later plan that needs them reads them back from the weights file). Returns bytes freed.

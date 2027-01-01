@@ -126,10 +126,12 @@ void dw_set_constants(DwParams& p, const Epilogue& e);
 // (p.wh = [N][Kp / 8][hi8], built by tc2_split_weights(.., hi_only)): two products per k4 (Ah.Bh + Al.Bh) and half the
 // B traffic; bit 1 = DIRECT: the tensor cores accumulate straight into the FP32 accumulator (no zeroed per-k16
 // temporary, no FADD; Volta truncates while accumulating, so the element error grows ~13x). Both change results;
-// prec 0 is the FP32-accurate scheme above.
+// prec 0 is the FP32-accurate scheme above. Bit 2 (A16) is used only together with W16 and DIRECT in CLIP:
+// a single FP16 per activation; B stored in K=32 tiles [Kp/32][N][32].
 // ks (split-K, set by the caller): ks > 1 splits the k tiles into ks contiguous ranges along gridDim.z (batch 1 only);
 // each writes its raw sums to p.part [ks][M][N] and tc2r adds them in split order, then applies the weight unscale
 // and the epilogue. Changes the summation order (results differ from ks = 1 at FP32 rounding level).
+constexpr int kPackedGemm = 7;  // W16 | DIRECT | A16
 struct Tc2Config { int bm, bn, wm, wn, bk, minb, late = 0, prec = 0, ks = 1; };
 constexpr Tc2Config kTc2Configs[] = {
     {128, 64, 64, 32, 16, 1}, {64, 128, 32, 64, 16, 1}, {128, 128, 64, 32, 16, 1}, {256, 64, 64, 32, 16, 1},
@@ -148,12 +150,21 @@ constexpr Tc2Config kTc2PConfigs[] = {
     {128, 64, 64, 32, 16, 2},     {128, 128, 64, 32, 32, 1, 1}, {128, 128, 64, 32, 16, 2},    {256, 64, 64, 32, 32, 1, 1},
     {64, 64, 64, 32, 32, 4, 1},   {64, 64, 64, 32, 16, 6},      {128, 64, 64, 64, 32, 2, 1},  {128, 128, 64, 64, 32, 1, 1},
     {64, 128, 32, 64, 32, 2, 1},  {128, 32, 64, 32, 32, 4, 1},  {64, 32, 32, 32, 32, 2, 1},   {32, 64, 32, 32, 32, 2, 1},
-    {128, 32, 32, 32, 32, 2, 1},  {64, 64, 32, 32, 16, 3}};
+    {128, 32, 32, 32, 32, 2, 1},  {64, 64, 32, 32, 16, 3}, {64, 128, 64, 32, 32, 3, 1}};
 constexpr int kNumTc2PConfigs = sizeof(kTc2PConfigs) / sizeof(kTc2PConfigs[0]);
+
+// Packed SigLIP GEMMs with 729 patch tokens on Volta. A wide tile reuses more operands across
+// concurrent streams. Smaller tiles leave fewer SMs idle at the end of a single image.
+constexpr Tc2Config kClipWide{128, 128, 128, 32, 32, 1, 1};
+constexpr Tc2Config kClipNarrow{128, 96, 128, 24, 32, 1, 1};
+constexpr Tc2Config kClipQuery{192, 96, 96, 24, 32, 1, 1};
+constexpr Tc2Config kClipParallel{96, 144, 96, 24, 32, 1, 1};
+constexpr Tc2Config kClipExpand{96, 128, 96, 32, 32, 1, 1};
+constexpr Tc2Config kClipReduce{64, 96, 64, 24, 32, 1, 1};
 // Loader usable by the tc2 kernel (-1: none): C % 4 == 0 for the vector loaders.
 int tc_pick_loader(const Params& p);
 // split_out: the output is written as [hi4 | lo4] fp16 units (the A operand of a kGemmSplit consumer, same values
-// and range check as that consumer's own split) instead of float4
+// and range check as that consumer's own split) instead of float4. In kPackedGemm both sides use contiguous FP16.
 std::string tc2_source(const Tc2Config& c, Loader l, bool prologue, const Epilogue& e, bool argmax = false, bool split_out = false);
 CUfunction tc2_kernel(const Tc2Config& c, Loader l, bool prologue, const Epilogue& e, bool argmax = false, bool split_out = false);
 // parts of the argmax mode for n columns: ceil(n / bn) * (bn / wn)
@@ -167,7 +178,8 @@ void tc2r_launch(CUfunction f, const Params& p, cudaStream_t s);
 // 2^scale_exp); *unscale (device, [N]) receives 2^-e_n. scale_exp < 0: no scaling, *unscale untouched.
 // kn: w_dev is [K][N] (matmul weights) instead of [N][K]
 // hi_only: fp16(w) alone as [N][Kp / 8][hi8] (the B operand of the W16 tier) instead of [N][Kp / 4][hi4 | lo4]
+// tiled: store hi_only weights in kPackedGemm order.
 void tc2_split_weights(const float* w_dev, int N, int K, void** interleaved, int* Kp, int scale_exp = -1, float** unscale = nullptr, bool kn = false,
-                       bool hi_only = false);
+                       bool hi_only = false, bool tiled = false);
 
 }  // namespace cg

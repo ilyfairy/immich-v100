@@ -2,7 +2,7 @@
 // Outputs of all configurations must be bit-identical to the first one's (results do not depend on the tiling).
 // TC2_CFGS="bm,bn,wm,wn,bk,minb[,late]];..." overrides the configuration list, CGBENCH_FILTER selects shapes by substring,
 // TC2_LOADER forces a loader (3: the input is pre-split on the host). TC2_PREC=n: precision tier n (cg::Tc2Config::prec,
-// candidates cg::kTc2PConfigs; outputs must still agree across configurations).
+// candidates cg::kTc2PConfigs; 7 selects packed CLIP GEMMs).
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -52,6 +52,8 @@ int main() {
   const int prec = std::getenv("TC2_PREC") ? std::atoi(std::getenv("TC2_PREC")) : 0;
   std::vector<cg::Tc2Config> cfgs = prec ? std::vector<cg::Tc2Config>(cg::kTc2PConfigs, cg::kTc2PConfigs + cg::kNumTc2PConfigs)
                                          : std::vector<cg::Tc2Config>(cg::kTc2Configs, cg::kTc2Configs + cg::kNumTc2Configs);
+  if (prec == cg::kPackedGemm)
+    cfgs.insert(cfgs.end(), {cg::kClipWide, cg::kClipNarrow, cg::kClipQuery, cg::kClipExpand, cg::kClipReduce, cg::kClipParallel});
   if (const char* e = std::getenv("TC2_CFGS")) {
     cfgs.clear();
     std::string s = e;
@@ -96,6 +98,7 @@ int main() {
   double tot = 0;
   int mism = 0;
   for (const Case& c : cases) {
+    if (prec == cg::kPackedGemm && std::strncmp(c.name, "clip", 4)) continue;
     if (filt && !std::strstr(c.name, filt)) continue;
     const int OH = (c.H + 2 * c.pt - c.R) / c.sh + 1, OW = (c.W + 2 * c.pl - c.S) / c.sw + 1;
     const size_t nx = size_t(c.N) * c.H * c.W * c.C, nw = size_t(c.K) * c.R * c.S * c.C, ny = size_t(c.N) * OH * OW * c.K;
@@ -117,7 +120,7 @@ int main() {
     p.ph = c.pt; p.pw = c.pl; p.ldo = c.K; p.flag = dflag;
     void* il = nullptr;
     float* wun = nullptr;
-    cg::tc2_split_weights(dw, c.K, p.K, &il, &p.Kp, 12, &wun, false, prec & 1);
+    cg::tc2_split_weights(dw, c.K, p.K, &il, &p.Kp, 12, &wun, false, prec & 1, prec == cg::kPackedGemm);
     p.wh = il; p.wun = wun;
     const int tl = std::getenv("TC2_LOADER") ? std::atoi(std::getenv("TC2_LOADER")) : cg::tc_pick_loader(p);
     if (tl == cg::kGemmSplit) {  // the input as a split_out producer writes it: per 4 floats [hi4 | lo4] fp16
@@ -126,8 +129,12 @@ int main() {
         for (int e = 0; e < 4; ++e) {
           const float v = x[u * 4 + e];
           const __half h = __float2half_rn(v);
-          hs[u * 8 + e] = h;
-          hs[u * 8 + 4 + e] = __float2half_rn(v - __half2float(h));
+          if (prec == cg::kPackedGemm) {
+            hs[u * 4 + e] = h;
+          } else {
+            hs[u * 8 + e] = h;
+            hs[u * 8 + 4 + e] = __float2half_rn(v - __half2float(h));
+          }
         }
       CK(cudaMemcpy(dx, hs.data(), nx * 4, cudaMemcpyHostToDevice));
     }

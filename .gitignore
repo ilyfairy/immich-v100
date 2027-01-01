@@ -2,8 +2,20 @@
 # scratch: test scripts, logs, profiles, dumps
 /.tmp/
 /.venv/
+.env
+.env.*
+!.env.example
+models.env
+immich-v100.service
 /third_party/cudnn/
 /models/
+/service/bin/
+/service/models/
+/service/.venv/
+*.onnx
+*.safetensors
+*.npy
+*.npz
 /testdata/
 /out/
 *.pyc

@@ -11,10 +11,15 @@
 
 | 组件 | 用途 | 许可 |
 |---|---|---|
-| OpenCV 4.14 | `opencv_world` 动态库：OCR 的轮廓提取和部分缩放、JPEG 以外格式的解码，人脸的 NMS 和对齐仿射变换 | Apache-2.0 |
+| OpenCV 4.14 | OCR 的轮廓提取和部分缩放, JPEG 以外格式的解码, 人脸的 NMS 和对齐仿射变换. Windows 使用 `opencv_world`, Linux 可链接独立模块 | Apache-2.0 |
+| libjpeg-turbo (Linux) | 通过系统的 libjpeg 接口解码 JPEG | IJG License, Modified BSD, zlib License |
 | NVIDIA CUDA Toolkit 12.9（cudart、cuBLAS、NVRTC） | 运行时 | NVIDIA CUDA EULA |
 | NVIDIA cuDNN 9.10 | 部分卷积 | NVIDIA cuDNN Software License Agreement |
-| OpenBLAS（numpy 自带的 `libscipy_openblas64_*.dll`） | OCR 透视变换系数求解、人脸对齐的相似变换估计，与 Immich 里的 numpy 调用逐位一致；部署时从 Immich ML 的 numpy 复制 | BSD-3-Clause |
+| OpenBLAS (NumPy 自带的 ILP64 版本) | OCR 透视变换系数求解和人脸对齐. Linux 从 `numpy.libs` 加载, Windows 部署时复制 DLL | BSD-3-Clause |
+
+## Python 服务
+
+依赖清单见 [service/requirements.txt](service/requirements.txt)。Pillow 的 ImageCms 模块调用 Little CMS 进行 ICC 色彩转换，pillow-jxl-plugin 提供 JPEG XL 解码。Linux CPython 环境额外使用 uvloop 和 httptools。安装包与其依赖的许可及声明见各包附带的元数据和许可文件。
 
 ## 模型（不随本项目分发，从 Immich ML 的模型缓存导出）
 
@@ -32,6 +37,7 @@
 |---|---|---|
 | Pillow：LANCZOS / BICUBIC 重采样（定点系数、先横后纵）、透视变换 BICUBIC | `src/pil.cpp`、`src/prep.cu` | MIT-CMU（HPND） |
 | OpenCV：`resize` 的 INTER_LINEAR 定点表、整数倍 INTER_AREA | `src/prep.cu` | Apache-2.0 |
+| libjpeg-turbo 的 JPEG 4:2:0 色度上采样和 YCbCr 到 RGB 定点转换 | `src/pil.cpp`、`src/prep.cu` | IJG License、Modified BSD、zlib License |
 | numpy：float32 pairwise summation 的分块顺序 | `src/npcompat.h` | BSD-3-Clause |
 
 Pillow 许可要求保留以下声明：

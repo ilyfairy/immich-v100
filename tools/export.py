@@ -11,10 +11,16 @@ import numpy as np
 import onnx
 from onnx import numpy_helper
 
+if __package__:
+    from . import model_v2
+else:
+    import model_v2
+
 
 def export(src: Path, name: str, outdir: Path) -> None:
     m = onnx.load(str(src))
     g = m.graph
+    extra = model_v2.lower(g, name) if model_v2.is_v2(g) else {}
     inits = {i.name: numpy_helper.to_array(i).astype(np.float32) if numpy_helper.to_array(i).dtype.kind == "f"
              else numpy_helper.to_array(i) for i in g.initializer}
     nodes = list(g.node)
@@ -101,20 +107,21 @@ def export(src: Path, name: str, outdir: Path) -> None:
 
     graph = {
         "name": name,
-        "source": str(src),
+        "source": src.relative_to(src.parent.parent).as_posix(),
         "inputs": [i.name for i in g.input if i.name not in inits],
         "outputs": [res(o.name) for o in g.output],
         "nodes": [{"op": n.op_type, "name": n.name, "inputs": list(n.input), "outputs": list(n.output),
                    "attrs": {a.name: attr(a) for a in n.attribute}} for n in final],
         "tensors": tensors,
     }
+    graph.update(extra)
     outdir.mkdir(parents=True, exist_ok=True)
     meta = {p.key: p.value for p in m.metadata_props}
     if "character" in meta:  # recognition charset (PP-OCR: blank prepended and space appended by the decoder)
         chars = meta["character"].splitlines()  # exactly what Immich's CtcDecoder does
         (outdir / f"{name}_charset.json").write_text(json.dumps(chars, ensure_ascii=False), encoding="utf-8")
         graph["charset"] = f"{name}_charset.json"
-    (outdir / f"{name}.bin").write_bytes(bytes(blob))
+    (outdir / f"{name}.bin").write_bytes(blob)
     (outdir / f"{name}.json").write_text(json.dumps(graph, indent=1), encoding="utf-8")
     print(f"{name}: {len(nodes)} -> {len(final)} nodes (folded {folded_bias} bias Add, {folded_bn} BN), "
           f"{len(tensors)} tensors, {len(blob) / 1e6:.1f} MB")

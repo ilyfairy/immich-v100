@@ -19,20 +19,20 @@ void ck(cudaError_t e, const char* what) {
   if (e != cudaSuccess) throw std::runtime_error(std::string("clip: ") + what + ": " + cudaGetErrorString(e));
 }
 
-std::unique_ptr<Engine2> make_engine(const std::string& models, bool tc) {
+std::unique_ptr<Engine2> make_engine(const std::string& models, bool tc, bool parallel = false) {
   auto e = std::make_unique<Engine2>(models + "/clipv.json", models + "/clipv.bin", false);
   e->set_tc(tc);
-  e->set_gemm_tc(tc);
-  const char* prec = std::getenv("IV100_GEMM_PREC");  // 0..3, see Clip::kGemmPrec
-  e->set_gemm_prec(prec ? std::atoi(prec) & 3 : Clip::kGemmPrec);
+  e->set_gemm_tc(tc, parallel);
+  const char* prec = std::getenv("IV100_GEMM_PREC");  // 0..4, see Clip::kGemmPrec
+  e->set_gemm_prec(prec ? std::atoi(prec) : Clip::kGemmPrec);
   e->prepare({1, 3, Clip::kSize, Clip::kSize});
-  if (tc) e->release_split_weights();  // the GEMM weights live on as their fp16 hi / lo split
+  if (tc) e->release_split_weights();  // GEMMs keep their own packed or split weights
   return e;
 }
 }  // namespace
 
-Clip::Clip(const std::string& models_dir) : models_(models_dir) {
-  eng_ = make_engine(models_, true);
+Clip::Clip(const std::string& models_dir, bool parallel) : models_(models_dir), gpu_chroma_(!parallel) {
+  eng_ = make_engine(models_, true, parallel);
   s_ = eng_->stream();
 }
 
@@ -58,47 +58,64 @@ void* Clip::ensure(Buf& b, size_t bytes, bool pinned) {
 
 bool Clip::run_encoded(const uint8_t* data, size_t size, float* out, ClipTimes* t, int* ow, int* oh) {
   auto t0 = clk::now();
-  int w = 0, h = 0, sent = 0;
+  int w = 0, h = 0, sent = 0, pitch420 = 0;
   uint8_t *hp = nullptr, *dp = nullptr;
   auto alloc = [&](size_t n) {
     ck(cudaStreamSynchronize(s_), "previous image");  // its uploads may still read the pinned buffer
     hp = static_cast<uint8_t*>(ensure(h_rgb_, n, true));
-    dp = static_cast<uint8_t*>(ensure(d_rgb_, n, false));
+    dp = static_cast<uint8_t*>(ensure(pitch420 ? d_tmp_ : d_rgb_, n, false));
     return hp;
   };
   auto rows = [&](int done) {  // upload complete rows while the rest decodes (in steps of >= 64 rows)
     if (!h || (done - sent < 64 && done < h)) return;
-    const size_t row = static_cast<size_t>(w) * 3;
-    ck(cudaMemcpyAsync(dp + sent * row, hp + sent * row, (done - sent) * row, cudaMemcpyHostToDevice, s_), "upload");
-    cudaStreamQuery(s_);  // WDDM batches commands: submit this copy now, so it overlaps the decoding
+    auto offset = [&](int lines) -> size_t {
+      return pitch420 ? static_cast<size_t>((lines + 15) / 16) * 24 * pitch420 : static_cast<size_t>(lines) * w * 3;
+    };
+    const size_t start = offset(sent);
+    ck(cudaMemcpyAsync(dp + start, hp + start, offset(done) - start, cudaMemcpyHostToDevice, s_), "upload");
+#ifdef _WIN32
+    cudaStreamQuery(s_);  // submit WDDM batches now to overlap copies with decoding
+#endif
     sent = done;
   };
-  rgb_on_device_ = false;
+  // alloc synchronized the previous request, including its pinned coefficient upload.
+  // Keep the rest of this request on the same stream; the CPU can enqueue inference
+  // while the GPU is still converting the last strips.
   if (pil::is_png(data, size)) {
-    if (!pil::decode_png(data, size, alloc, w, h)) return false;  // run_rgb uploads it
+    if (!pil::decode_png(data, size, alloc, w, h)) return false;
+    ck(cudaMemcpyAsync(dp, hp, static_cast<size_t>(w) * h * 3, cudaMemcpyHostToDevice, s_), "upload PNG");
   } else {
-    if (!pil::decode_jpeg(data, size, alloc, w, h, rows)) return false;
-    rgb_on_device_ = sent == h;
+    // Let libjpeg finish RGB on parallel handles, overlapping its work with earlier GPU
+    // requests. On the latency plan, offload chroma upsampling and halve the upload.
+    if (!pil::decode_jpeg(data, size, alloc, w, h, rows, gpu_chroma_ ? &pitch420 : nullptr) || sent != h) return false;
+    if (pitch420) {
+      auto* rgb = static_cast<uint8_t*>(ensure(d_rgb_, static_cast<size_t>(w) * h * 3, false));
+      prep::jpeg420_rgb(dp, rgb, w, h, pitch420, s_);
+      dp = rgb;
+    }
   }
   if (t) t->decode = ms_since(t0);
   if (ow) *ow = w;
   if (oh) *oh = h;
-  run_rgb(static_cast<const uint8_t*>(h_rgb_.p), w, h, out, t);
+  run_device_rgb(dp, w, h, out, t);
   return true;
 }
 
 void Clip::run_rgb(const uint8_t* rgb, int w, int h, float* out, ClipTimes* t) {
-  auto t0 = clk::now();
+  ck(cudaStreamSynchronize(s_), "previous image");
   const size_t bytes = static_cast<size_t>(w) * h * 3;
   auto* dr = static_cast<uint8_t*>(ensure(d_rgb_, bytes, false));
-  if (!rgb_on_device_) ck(cudaMemcpyAsync(dr, rgb, bytes, cudaMemcpyHostToDevice, s_), "upload");  // else uploaded while decoding
-  rgb_on_device_ = false;
+  ck(cudaMemcpyAsync(dr, rgb, bytes, cudaMemcpyHostToDevice, s_), "upload");
+  run_device_rgb(dr, w, h, out, t);
+}
+
+void Clip::run_device_rgb(const uint8_t* dr, int w, int h, float* out, ClipTimes* t) {
+  auto t0 = clk::now();
   // Image.resize((384, 384), BICUBIC): Pillow's two fixed-point passes
   pil::ResamplePlan rp = pil::plan_bicubic(w, h, kSize, kSize);
   const size_t nbh = rp.bounds_h.size(), nbv = rp.bounds_v.size(), nkh = rp.kk_h.size(), nkv = rp.kk_v.size();
   const size_t coef_bytes = std::max<size_t>((nbh + nbv + nkh + nkv) * 4, 4);
   auto* hc = static_cast<int32_t*>(ensure(h_coef_, coef_bytes, true));
-  ck(cudaStreamSynchronize(s_), "coef reuse");  // the previous run may still read h_coef_
   std::memcpy(hc, rp.bounds_h.data(), nbh * 4);
   std::memcpy(hc + nbh, rp.bounds_v.data(), nbv * 4);
   std::memcpy(hc + nbh + nbv, rp.kk_h.data(), nkh * 4);

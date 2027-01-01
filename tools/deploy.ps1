@@ -34,9 +34,9 @@ foreach ($f in 'clipv.json', 'clipv.bin', 'facedet.json', 'facedet.bin', 'facere
 # same cuDNN algorithm choices as the tested build (results then match the CLI bit for bit); JIT cubins skip NVRTC
 if (Test-Path "$repo\models\cudnn_algos.txt") { Copy-Item "$repo\models\cudnn_algos.txt" "$Dest\models\" -Force }
 if (Test-Path "$repo\models\jit_cache") { Copy-Item "$repo\models\jit_cache" "$Dest\models\" -Recurse -Force }
-Copy-Item "$repo\service\app.py" "$Dest\" -Force
+Copy-Item "$repo\service\app.py", "$repo\service\iv100_color.py" "$Dest\" -Force
 if (-not (Test-Path "$Dest\.venv\Scripts\python.exe")) { uv venv --python 3.13 "$Dest\.venv" -q }
-uv pip install --python "$Dest\.venv\Scripts\python.exe" -q --link-mode copy fastapi uvicorn httpx python-multipart numpy orjson
+uv pip install --python "$Dest\.venv\Scripts\python.exe" -q --link-mode copy fastapi uvicorn httpx python-multipart numpy orjson Pillow==13.0.0 pillow-jxl-plugin==1.3.8
 Set-Content -Encoding ASCII "$Dest\start.cmd" @"
 @echo off
 rem Immich V100 service (Immich ML front on :3003: OCR, CLIP and faces on the V100, the rest proxied) - started by the "Immich V100" scheduled task

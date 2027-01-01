@@ -1,7 +1,7 @@
 """Layer-by-layer check of the engine against onnxruntime (fp32, CPU EP) on the original ONNX model.
 
   check.py det|rec <image> [--width W] [--size H W]
-Builds a real input from a test image, runs build/check.exe --all, runs ORT exposing the same intermediate tensors,
+Builds a real input from a test image, runs the check tool with --all, runs ORT exposing the same intermediate tensors,
 and reports per-tensor relative error (max|diff| / max|ref|) in execution order."""
 import os
 import argparse
@@ -46,7 +46,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     x = make_input(args.kind, args.image, args.size, args.width)
     np.save(out / "input.npy", x)
-    r = subprocess.run([str(root / "run.cmd"), "check", str(root / "models"), args.kind, str(out / "input.npy"), str(out / "eng"), "--all"] + (["--v2"] if args.v2 else []) + (["--fp16"] if args.fp16 else []),
+    command = [root / "run.cmd", "check"] if sys.platform == "win32" else [root / "build" / "check"]
+    r = subprocess.run([*command, str(root / "models"), args.kind, str(out / "input.npy"), str(out / "eng"), "--all"] + (["--v2"] if args.v2 else []) + (["--fp16"] if args.fp16 else []),
                        capture_output=True, text=True)
     print(r.stdout.strip(), r.stderr.strip())
     if r.returncode:

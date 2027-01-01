@@ -23,9 +23,13 @@
 #include <string>
 #include <tuple>
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include "engine2.h"
 #include "kernels.cuh"
@@ -46,7 +50,7 @@ constexpr int kRecHeight = 48;
 constexpr int kRecWidths[] = {224, 320, 448, 640, 1280, 2048};  // immich_model OCR_RECOGNITION_WIDTHS
 
 // ---- recognition padding skip
-// A batch row is zero beyond its line's content width rw. Up to kRecCut (the input of AveragePool.0) the network is
+// A batch row is constant beyond its line's content width rw. Up to kRecCut (the input of AveragePool.0) the network is
 // horizontally local except for the SE means, and a column there depends on input columns within kRecReach pixels
 // on either side (receptive field from the graph, at horizontal stride kRecCutStride). So with S = rw_max + kRecReach
 // rounded up to the stride and Wc >= S + kRecReach + kRecCutStride (Wc a multiple of 32 like the padded width W):
@@ -190,13 +194,14 @@ std::vector<int> reading_order(const std::vector<std::array<cv::Point2f, 4>>& bo
 // pivoting) and casts the result back to float32. numpy wheels ship OpenBLAS, whose DYNAMIC_ARCH kernels decide the
 // rounding of the near-zero terms (e.g. 1e-15 instead of 0 for an axis-aligned box).
 // PIL's BICUBIC truncates to uint8, so those terms can flip crop pixels. For bit-exact crops we call the very same
-// library: libscipy_openblas64_*.dll from Immich's numpy (numpy.libs), found via IV100_LAPACK_DLL (a file or a
-// directory) or next to this module. Without it the hand-written LU below is used (rarely differs, never in text
+// library: libscipy_openblas64_ from numpy.libs, selected by IV100_LAPACK_DLL or deployed next to the Windows
+// module. Without it the hand-written LU below is used (rarely differs, never in text
 // or boxes, only in a few text scores).
 using dgesv_t = void (*)(const int64_t* n, const int64_t* nrhs, double* a, const int64_t* lda, int64_t* ipiv, double* b,
                          const int64_t* ldb, int64_t* info);
 std::string g_lapack_name = "built-in LU";
 
+#ifdef _WIN32
 HMODULE load_openblas_in(const std::string& dir) {
   WIN32_FIND_DATAA fd;
   HANDLE h = FindFirstFileA((dir + "\\libscipy_openblas64_*.dll").c_str(), &fd);
@@ -231,12 +236,23 @@ HMODULE numpy_openblas() {
   }();
   return mod;
 }
+#else
+void* numpy_openblas() {
+  static void* mod = []() -> void* {
+    const char* path = std::getenv("IV100_LAPACK_DLL");
+    if (!path || !*path) return nullptr;
+    void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (handle) g_lapack_name = path;
+    return handle;
+  }();
+  return mod;
+}
+#endif
 
 dgesv_t lapack_dgesv() {
   static dgesv_t f = [] () -> dgesv_t {
-    HMODULE m = numpy_openblas();
-    if (!m) return nullptr;
-    auto p = reinterpret_cast<dgesv_t>(GetProcAddress(m, "scipy_dgesv64_"));
+    if (!numpy_openblas()) return nullptr;
+    auto p = reinterpret_cast<dgesv_t>(numpy_blas_symbol("scipy_dgesv64_"));
     if (!p) g_lapack_name = "built-in LU (no scipy_dgesv64_ in " + g_lapack_name + ")";
     return p;
   }();
@@ -299,8 +315,18 @@ const std::string& lapack_solver() {
 }
 
 void* numpy_blas_symbol(const char* name) {
-  HMODULE m = numpy_openblas();
-  return m ? reinterpret_cast<void*>(GetProcAddress(m, name)) : nullptr;
+  auto m = numpy_openblas();
+  if (!m) return nullptr;
+#ifdef _WIN32
+  return reinterpret_cast<void*>(GetProcAddress(m, name));
+#else
+  // Linux wheels mangle Fortran ILP64 names with an extra underscore. CBLAS names are unchanged.
+  if (void* p = dlsym(m, name)) return p;
+  std::string symbol(name);
+  if (!symbol.ends_with("64_")) return nullptr;
+  symbol.insert(symbol.size() - 3, "_");
+  return dlsym(m, symbol.c_str());
+#endif
 }
 
 struct Ocr::Engines {
@@ -380,6 +406,8 @@ Ocr::Ocr(const std::string& models_dir, OcrOptions opt) : models_(models_dir), o
   std::ifstream f(models_ + "/rec_charset.json");
   if (!f) throw std::runtime_error("missing rec_charset.json");
   auto j = nlohmann::json::parse(f);
+  std::ifstream rec_graph(models_ + "/rec.json");
+  rec_pad_ = nlohmann::json::parse(rec_graph).value("rec_pad", 0.f);
   charset_.push_back("");
   for (auto& c : j) charset_.push_back(utf8_from_json(c));
   charset_.push_back(" ");
@@ -882,7 +910,7 @@ OcrResult Ocr::run_rgb_impl(const uint8_t* rgb, int width, int height, const Req
     cudaMemcpyAsync(db, hb, box_bytes + tab_bytes, cudaMemcpyHostToDevice, cs);
     auto* dcrop = static_cast<uint8_t*>(ensure(d_crops_, std::max<long long>(crop_bytes, 1), false));
     d_in = static_cast<float*>(ensure(d_recin_, arena * sizeof(float), false));
-    cudaMemsetAsync(d_in, 0, arena * sizeof(float), cs);
+    prep::fill_canvas(d_in, arena, rec_pad_, cs);
     const auto* dbx = reinterpret_cast<const prep::CropBox*>(db);
     prep::perspective_crops(static_cast<const uint8_t*>(d_rgb_.p), width, height, dbx, static_cast<int>(n), pix, dcrop, cs);
     prep::resize_crops(dcrop, dbx, reinterpret_cast<const int*>(db + box_bytes), static_cast<int>(n), opix, d_in, cs);
@@ -894,7 +922,7 @@ OcrResult Ocr::run_rgb_impl(const uint8_t* rgb, int width, int height, const Req
     for (size_t ci = 0; ci < chunks.size(); ++ci) chunks[ci].input = base + chunk_off[ci];
   }
   if (!gpu_crops || check_crops) {
-  for (auto& c : chunks) std::memset(c.input, 0, c.count * sizeof(float));
+  for (auto& c : chunks) std::fill_n(c.input, c.count, rec_pad_);
 #pragma omp parallel for schedule(dynamic)
   for (int k = 0; k < static_cast<int>(n); ++k) {
     Chunk& c = chunks[slot[k].first];

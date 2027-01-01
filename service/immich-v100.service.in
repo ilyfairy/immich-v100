@@ -1,0 +1,15 @@
+[Unit]
+Description=Immich V100 (OCR, CLIP and face recognition)
+
+[Service]
+WorkingDirectory=@SERVICE_DIR@
+Environment=IV100_UPSTREAM=@UPSTREAM@
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MACHINE_LEARNING_MODEL_REVISION=v2
+EnvironmentFile=-@SERVICE_DIR@/models.env
+ExecStart="@SERVICE_DIR@/.venv/bin/python" -u app.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

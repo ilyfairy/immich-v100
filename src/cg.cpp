@@ -356,6 +356,15 @@ const char* kTc2Body = R"CG(
 #define NT (WARPS_M * WARPS_N * 32)
 #define FM (WM / 32)                 // 32-row groups per warp
 #define FN (WN / 8)                  // 8-column groups per warp
+#if A16
+#define KG (BK / 8)                  // one 16-byte unit holds eight FP16 activations
+#define RB (2 * BK)
+#if KG == 2
+#define SWZ(r) (((r) >> 2) & 1)
+#else
+#define SWZ(r) (((r) >> 1) & 3)
+#endif
+#else
 #define KG (BK / 4)                  // k4 groups per stage
 #define ROW (2 * BK)                 // shared row stride in halves (no padding: XOR-swizzled 16-byte units)
 #define RB (2 * ROW)                 // shared row stride in bytes (64 or 128)
@@ -363,6 +372,7 @@ const char* kTc2Body = R"CG(
 #define SWZ(r) (((r) >> 1) & 3)
 #else
 #define SWZ(r) ((r) & 7)
+#endif
 #endif
 #define UNIT(r, g) (((g) ^ SWZ(r)) * 8)   // half offset of k4 group g in row r
 #if W16  // B rows hold fp16(w) only: 16-byte units of k8 (hi4 of groups 2u, 2u + 1)
@@ -380,8 +390,8 @@ const char* kTc2Body = R"CG(
 #define RBB RB
 #define SWZB(r) SWZ(r)
 #endif
-#define ASTAGE (BM * RB)             // bytes per A stage (a power of two)
-#define BSTAGE (BN * RBB)            // bytes per B stage (a power of two)
+#define ASTAGE (BM * RB)             // bytes per A stage
+#define BSTAGE (BN * RBB)            // bytes per B stage
 #define BOFF (2 * ASTAGE)            // B stages follow the two A stages
 #define AS ((BM * KG) / NT)          // A float4 slots per thread and stage
 #define BCH (BN * KGB)               // B 16-byte chunks per stage
@@ -415,7 +425,11 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) tc2(const Params p) {
   extern __shared__ __align__(16) unsigned char smem[];  // A stages [2][BM][RB], then B stages [2][BN][RB]
   static_assert((NT / KG) % 8 == 0, "rows a thread stores must share the swizzle");
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp / WARPS_N, wn = warp % WARPS_N;
+#if A16
+  const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN;
+#else
   const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+#endif
   const int nk = (p.K + BK - 1) / BK;
 #if KSPLIT > 1  // this split's k tiles (the host keeps KSPLIT <= nk, so no range is empty)
   const int kt0 = static_cast<int>(static_cast<long long>(nk) * blockIdx.z / KSPLIT), kt1 = static_cast<int>(static_cast<long long>(nk) * (blockIdx.z + 1) / KSPLIT);
@@ -480,8 +494,8 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) tc2(const Params p) {
     }
   };
 #else
-#if LOADER == 3
-  uint4 ra[AS];  // pre-split [hi4 | lo4] units (written by a SPLITOUT producer: same values, same range check)
+#if LOADER == 3 || A16
+  uint4 ra[AS];  // 16 bytes: eight FP16 values (A16), or four high/low pairs
 #else
   float4 ra[AS];
 #endif
@@ -510,7 +524,13 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) tc2(const Params p) {
     a_img[i] = img;
 #endif
 #if LOADER == 0 || LOADER == 3
+#if A16 && LOADER == 3
+    a_ptr[i] = X + (long long)m * (LDA / 2) + g * 4;
+#elif A16
+    a_ptr[i] = X + (long long)m * LDA + g * 8;
+#else
     a_ptr[i] = X + (long long)m * LDA + g * 4;
+#endif
 #else
     const int q = m - img * OHW, oh = q / p.OW, ow = q - oh * p.OW;
     a_ih0[i] = oh * p.sh - p.ph;
@@ -520,7 +540,11 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) tc2(const Params p) {
   }
   auto loadA = [&](int kt, int f) {
 #if LOADER == 0 || LOADER == 3
+#if A16
+    const int c = kt * BK + g * 8;
+#else
     const int c = kt * BK + g * 4;
+#endif
     const bool kin = c < p.K;
 #else
     const int c = kc;
@@ -529,9 +553,22 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) tc2(const Params p) {
 #pragma unroll
     for (int i = 0; i < AS; ++i) {
       if (PH(i, AS) != f) continue;
-#if LOADER == 3
+#if A16 && LOADER == 0
       uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (kin) {
+        const float4* src = reinterpret_cast<const float4*>(a_ptr[i] + kt * BK);
+        const uint4 lo = split4(__ldg(src));
+        const uint4 hi = split4(__ldg(src + 1));
+        v = make_uint4(lo.x, lo.y, hi.x, hi.y);
+      }
+      ra[i] = v;
+#elif LOADER == 3
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+#if A16
+      if (kin) v = __ldg(reinterpret_cast<const uint4*>(a_ptr[i] + kt * (BK / 2)));
+#else
       if (kin) v = __ldg(reinterpret_cast<const uint4*>(a_ptr[i] + kt * BK));
+#endif
       ra[i] = v;
 #else
       float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -561,7 +598,7 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) tc2(const Params p) {
   auto storeA = [&](unsigned st, int f) {
 #pragma unroll
     for (int i = 0; i < AS; ++i)
-#if LOADER == 3
+#if LOADER == 3 || A16
       if (PH(i, AS) == f) *reinterpret_cast<uint4*>(smem + st + soff + i * (NT / KG) * RB) = ra[i];
 #else
       if (PH(i, AS) == f) *reinterpret_cast<uint4*>(smem + st + soff + i * (NT / KG) * RB) = split4(ra[i]);
@@ -578,13 +615,22 @@ R"CG(  // ---- B loader: pre-split interleaved weights [N][Kp / 4][hi4 | lo4] (W
 #pragma unroll
   for (int j = 0; j < BS; ++j) {
     const int row = srowb + j * (NT / KGB);
+#if A16
+    // [Kp/32][N][32] keeps each warp's neighboring weight rows contiguous.
+    b_ptr[j] = reinterpret_cast<const __half*>(p.wh) + (long long)min(n0 + row, p.N - 1) * 32 + gb * 8;
+#else
     b_ptr[j] = reinterpret_cast<const __half*>(p.wh) + blockIdx.z * p.bsw + ((long long)min(n0 + row, p.N - 1) * (p.Kp / (W16 ? 8 : 4)) + gb) * 8;
+#endif
   }
   auto loadB = [&](int kt, int f) {
 #pragma unroll
     for (int j = 0; j < BS; ++j) {
       if (PH(j, BS) != f || (BCH % NT && tid + j * NT >= BCH)) continue;
+#if A16
+      rb[j] = __ldg(reinterpret_cast<const uint4*>(b_ptr[j] + (long long)(kt * BK / 32) * p.N * 32 + kt * BK % 32));
+#else
       rb[j] = __ldg(reinterpret_cast<const uint4*>(b_ptr[j] + kt * (KGB * 8)));
+#endif
     }
   };
   auto storeB = [&](unsigned st, int f) {
@@ -618,7 +664,8 @@ R"CG(  // ---- B loader: pre-split interleaved weights [N][Kp / 4][hi4 | lo4] (W
   // register prefetch of the next stage in PF phases (one per k16 step: fewer live registers with BK = 32)
   for (int kt = kt0; kt < kt1; ++kt) {
     const bool more = kt + 1 < kt1;
-    const unsigned xas = xa | ca, xbs = BOFF + (xb | cb);
+    // A 96-row stage need not be a power of two; its base and row offsets can share bits.
+    const unsigned xas = xa + ca, xbs = BOFF + xb + cb;
 #pragma unroll
     for (int k16 = 0; k16 < BK / 16; ++k16) {
 #if LATESTS  // all of the next stage's loads now, all stores at the end of the stage
@@ -636,15 +683,30 @@ R"CG(  // ---- B loader: pre-split interleaved weights [N][Kp / 4][hi4 | lo4] (W
 #define TACC t
 #endif
 #if W16
+#if A16
+      uint4 aw[FM];
+#endif
       uint4 bw[FN];  // B unit of k4 groups (2u, 2u + 1): hi4 of group 2u in .x .y, of group 2u + 1 in .z .w
 #endif
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
         const unsigned gq = (k16 * 4 + q) * 16;
+#if A16
+        if ((q & 1) == 0) {
+          const unsigned char* pa = smem + (xas ^ ((k16 * 2 + (q >> 1)) * 16));
+#pragma unroll
+          for (int i = 0; i < FM; ++i) aw[i] = *reinterpret_cast<const uint4*>(pa + i * 32 * RB);
+        }
+        uint2 a[FM];
+#pragma unroll
+        for (int i = 0; i < FM; ++i)
+          a[i] = (q & 1) ? make_uint2(aw[i].z, aw[i].w) : make_uint2(aw[i].x, aw[i].y);
+#else
         const unsigned char* pa = smem + (xas ^ gq);
         uint4 a[FM];
 #pragma unroll
         for (int i = 0; i < FM; ++i) a[i] = *reinterpret_cast<const uint4*>(pa + i * 32 * RB);
+#endif
 #if W16
         if ((q & 1) == 0) {
           const unsigned char* pb = smem + (xbs ^ ((k16 * 2 + (q >> 1)) * 16));
@@ -659,6 +721,7 @@ R"CG(  // ---- B loader: pre-split interleaved weights [N][Kp / 4][hi4 | lo4] (W
             if (q == 0 && !DIRECT) mma0(TACC[i][j], a[i].x, a[i].y, b0, b1, zero);  // Ah.Bh
             else mma1(TACC[i][j], a[i].x, a[i].y, b0, b1);
           }
+#if !A16
 #pragma unroll
         for (int i = 0; i < FM; ++i)
 #pragma unroll
@@ -666,6 +729,7 @@ R"CG(  // ---- B loader: pre-split interleaved weights [N][Kp / 4][hi4 | lo4] (W
             const unsigned b0 = (q & 1) ? bw[j].z : bw[j].x, b1 = (q & 1) ? bw[j].w : bw[j].y;
             mma1(TACC[i][j], a[i].z, a[i].w, b0, b1);  // Al.Bh
           }
+#endif
 #else
         const unsigned char* pb = smem + (xbs ^ gq);
         uint4 bb[FN];
@@ -771,8 +835,18 @@ R"CG(  // ---- B loader: pre-split interleaved weights [N][Kp / 4][hi4 | lo4] (W
   for (int i = 0; i < FM; ++i) {
 #pragma unroll
     for (int j = 0; j < FN; ++j)
+#if A16
+#pragma unroll
+      for (int e = 0; e < 8; e += 2) {
+        const int r = (e & 2) + (lane & ~2);
+        // Exchange rows differing in bit 3 across banks when a half warp writes pairs.
+        const int rr = r ^ ((r & 8) >> 2);
+        *reinterpret_cast<float2*>(Cw + rr * LDW + j * 8 + (lane & 2) + (e & 4)) = make_float2(acc[i][j][e], acc[i][j][e + 1]);
+      }
+#else
 #pragma unroll
       for (int e = 0; e < 8; ++e) Cw[((e & 2) + (lane & ~2)) * LDW + j * 8 + (lane & 2) + (e & 5)] = acc[i][j][e];
+#endif
     __syncwarp();
     for (int q = lane; q < 32 * (WN / 4); q += 32) {
       const int row = q / (WN / 4), col = (q % (WN / 4)) * 4;
@@ -780,7 +854,8 @@ R"CG(  // ---- B loader: pre-split interleaved weights [N][Kp / 4][hi4 | lo4] (W
       if (m < p.M && n < p.N) {
         const int img = m / OHW;
         (void)img;
-        float4 a4 = *reinterpret_cast<const float4*>(Cw + row * LDW + col);
+        const int rr = A16 ? (row ^ ((row & 8) >> 2)) : row;
+        float4 a4 = *reinterpret_cast<const float4*>(Cw + rr * LDW + col);
         if (p.wun) {
           const float4 un = __ldg(reinterpret_cast<const float4*>(p.wun + n));
           a4.x *= un.x; a4.y *= un.y; a4.z *= un.z; a4.w *= un.w;
@@ -798,8 +873,13 @@ R"CG(  // ---- B loader: pre-split interleaved weights [N][Kp / 4][hi4 | lo4] (W
             h[e] = __float2half_rn(o[e]);
             l[e] = __float2half_rn(o[e] - __half2float(h[e]));
           }
+#if A16
+          reinterpret_cast<uint2*>(yo)[((long long)m * p.ldo + p.coff + n) / 4] =
+              make_uint2(pack2(h[0], h[1]), pack2(h[2], h[3]));
+#else
           *reinterpret_cast<uint4*>(yo + (long long)m * p.ldo + p.coff + n) =
               make_uint4(pack2(h[0], h[1]), pack2(h[2], h[3]), pack2(l[0], l[1]), pack2(l[2], l[3]));
+#endif
         }
 #else
         *reinterpret_cast<float4*>(yo + (long long)m * p.ldo + p.coff + n) = make_float4(o[0], o[1], o[2], o[3]);
@@ -990,7 +1070,12 @@ std::string tc2_source(const Tc2Config& c, Loader l, bool prologue, const Epilog
     << (prologue ? 1 : 0) << "\n#define ARGMAX " << (argmax ? 1 : 0) << "\n#define SPLITOUT " << (split_out ? 1 : 0)
     << "\n#define LATESTS " << c.late << "\n#define W16 " << (c.prec & 1) << "\n#define DIRECT "
     << ((c.prec >> 1) & 1) << "\n#define KSPLIT " << c.ks << "\n";
-  s << kParams << epi_function(e, false, "Params");
+  if (c.prec & 4) {
+    if (c.prec != kPackedGemm || (l != kGemm && l != kGemmSplit) || prologue || argmax || (c.bk != 16 && c.bk != 32))
+      throw std::invalid_argument("tc2: unsupported packed GEMM configuration");
+  }
+  s << "#define A16 " << (c.prec == kPackedGemm ? 1 : 0) << "\n";
+  s << kParams << epi_function(e, c.prec == kPackedGemm, "Params");
   std::ostringstream pre, row;
   for (int k = 0; k < e.nslot; ++k) {
     std::string K = std::to_string(k), ptr = "in" + K;
@@ -1012,8 +1097,8 @@ std::string tc2_source(const Tc2Config& c, Loader l, bool prologue, const Epilog
 }
 
 size_t tc2_smem(const Tc2Config& c) {
-  // A rows [hi4 | lo4] (4 * bk bytes); B rows the same, or fp16 hi only (2 * bk bytes) in the W16 tier
-  size_t stages = static_cast<size_t>(2) * (c.bm * (4 * c.bk) + c.bn * ((c.prec & 1) ? 2 : 4) * c.bk);
+  // Two bytes per packed element, four for a high/low pair.
+  size_t stages = static_cast<size_t>(2) * (c.bm * ((c.prec & 4) ? 2 : 4) * c.bk + c.bn * ((c.prec & 1) ? 2 : 4) * c.bk);
   size_t epi = static_cast<size_t>(c.bm / c.wm) * (c.bn / c.wn) * 32 * (c.wn + 4) * 4;
   return std::max(stages, epi);
 }
@@ -1031,6 +1116,11 @@ void tc2_launch(CUfunction f, const Tc2Config& c, const Params& p, cudaStream_t 
   unsigned gx = static_cast<unsigned>((p.N + c.bn - 1) / c.bn), gy = static_cast<unsigned>((p.M + c.bm - 1) / c.bm);
   unsigned nt = static_cast<unsigned>(c.bm / c.wm * (c.bn / c.wn) * 32);
   void* args[] = {const_cast<Params*>(&p)};
+  if (c.prec == kPackedGemm) {
+    // Sweep query rows first so adjacent blocks reuse the same tile of weights.
+    if (p.K % 8 || p.batch != 1 || gx > 65535) throw std::invalid_argument("tc2: unsupported packed GEMM shape");
+    std::swap(gx, gy);
+  }
   const unsigned gz = static_cast<unsigned>(c.ks > 1 ? c.ks : p.batch > 1 ? p.batch : 1);
   CU(cuLaunchKernel(f, gx, gy, gz, nt, 1, 1, static_cast<unsigned>(tc2_smem(c)), s, args, nullptr));
 }
@@ -1100,7 +1190,8 @@ void tc2r_launch(CUfunction f, const Params& p, cudaStream_t s) {
   CU(cuLaunchKernel(f, blocks, 1, 1, 256, 1, 1, 0, s, args, nullptr));
 }
 
-void tc2_split_weights(const float* w_dev, int N, int K, void** il, int* Kp, int scale_exp, float** unscale, bool kn, bool hi_only) {
+void tc2_split_weights(const float* w_dev, int N, int K, void** il, int* Kp, int scale_exp, float** unscale, bool kn, bool hi_only, bool tiled) {
+  if (tiled && !hi_only) throw std::invalid_argument("tc2: tiled weights require FP16");
   int kp = (K + 31) / 32 * 32;
   std::vector<float> w(static_cast<size_t>(N) * K);
   if (cudaMemcpy(w.data(), w_dev, w.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) throw std::runtime_error("tc2_split_weights: copy");
@@ -1135,7 +1226,8 @@ void tc2_split_weights(const float* w_dev, int N, int K, void** il, int* Kp, int
       float v = w[static_cast<size_t>(n) * K + k];
       __half a = __float2half_rn(v);
       if (hi_only) {  // [N][Kp / 8][hi8]
-        h[static_cast<size_t>(n) * kp + k] = a;
+        const size_t dst = tiled ? (static_cast<size_t>(k / 32) * N + n) * 32 + (k & 31) : static_cast<size_t>(n) * kp + k;
+        h[dst] = a;
         continue;
       }
       size_t base = (static_cast<size_t>(n) * (kp / 4) + k / 4) * 8 + (k & 3);

@@ -1,7 +1,11 @@
 #include "jit.h"
 
 #include <nvrtc.h>
+#ifdef _WIN32
 #include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -65,7 +69,12 @@ bool disk_load(const std::string& id, std::vector<char>& cubin) {
 void disk_store(const std::string& id, const std::vector<char>& cubin) {
   if (g_disk.empty()) return;
   // written under a per-process name, then renamed: other processes never see a partial file
-  const std::string path = disk_path(id), tmp = path + "." + std::to_string(_getpid()) + ".tmp";
+#ifdef _WIN32
+  const int pid = _getpid();
+#else
+  const auto pid = getpid();
+#endif
+  const std::string path = disk_path(id), tmp = path + "." + std::to_string(pid) + ".tmp";
   bool ok = false;
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);

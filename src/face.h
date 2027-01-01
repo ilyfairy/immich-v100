@@ -69,6 +69,7 @@ class Face {
   Buf h_rgb_, d_rgb_, h_tab_, d_tab_, h_cand_, d_cand_, h_crop_, d_crop_, h_emb_;
   bool rgb_on_device_ = false;  // run_encoded uploaded the image while decoding
   int img_w_ = 0, img_h_ = 0, lb_w_ = 0, lb_h_ = 0, lb_area2_ = 0;
+  float embedding_norm_floor_ = 0.f;  // v2 ArcFace includes L2 normalization
   bool fallback_used_ = false;
   float head_scale_[3] = {1.f, 1.f, 1.f};  // box scale per stride (facedet.json "head_scales")
 };

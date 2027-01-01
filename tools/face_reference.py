@@ -13,7 +13,10 @@ min_score = float(sys.argv[4]) if len(sys.argv) > 4 else 0.7
 entries = {"facial-recognition": {"detection": {"modelName": "antelopev2", "options": {"minScore": min_score}},
                                   "recognition": {"modelName": "antelopev2", "options": {}}}}
 out = {"model": "antelopev2", "min_score": min_score, "images": {}}
-files = sorted(Path(sys.argv[1]).glob("*.jpg"))
+files = sorted(p for p in Path(sys.argv[1]).iterdir()
+               if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+if not files:
+    sys.exit("No JPEG or PNG images found")
 n_faces = 0
 with httpx.Client(timeout=600) as c:
     for f in files:

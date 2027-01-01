@@ -24,6 +24,11 @@ import numpy as np
 import onnx
 from onnx import numpy_helper, shape_inference
 
+if __package__:
+    from . import model_v2
+else:
+    import model_v2
+
 
 def attrs_of(n):
     out = {}
@@ -64,11 +69,19 @@ def fold(op, ins, a):
 def export(src: Path, name: str, outdir: Path, fixed_hw=None, merge_heads=False) -> None:
     m = onnx.load(str(src))
     g = m.graph
+    v2 = model_v2.is_v2(g)
+    extra = {}
+    if v2:
+        extra = model_v2.lower(g, name)
+        # v2 exports direct Resize scales and already merged SCRFD convolutions.
+        fixed_hw = None
+        merge_heads = False
     if fixed_hw:  # static input shape so every Shape folds
         dims = g.input[0].type.tensor_type.shape.dim
         dims[0].dim_value = 1
         dims[2].dim_value, dims[3].dim_value = fixed_hw
-    m = shape_inference.infer_shapes(m)
+    if not v2:
+        m = shape_inference.infer_shapes(m)
     g = m.graph
     shapes, ranks = {}, {}
     for vi in list(g.value_info) + list(g.input) + list(g.output):
@@ -186,7 +199,9 @@ def export(src: Path, name: str, outdir: Path, fixed_hw=None, merge_heads=False)
             gamma, beta, mean, var = (consts[x].astype(np.float64) for x in ins[1:5])
             k = gamma / np.sqrt(var + a.get("epsilon", 1e-5))
             c = beta - mean * k
-            shape = [-1] + [1] * (ranks[n.input[0]] - 2)  # per channel (axis 1)
+            # The v2 ArcFace projection folds the final BN into Gemm. Only spatial BNs remain.
+            rank = 4 if v2 else ranks[n.input[0]]
+            shape = [-1] + [1] * (rank - 2)  # per channel (axis 1)
             t = n.name + "_scaled"
             out.append({"op": "Mul", "name": n.name + "_mul", "inputs": [ins[0], const(k.reshape(shape), n.name + "_k")], "outputs": [t], "attrs": {}})
             out.append({"op": "Add", "name": n.name + "_add", "inputs": [t, const(c.reshape(shape), n.name + "_c")], "outputs": [n.output[0]], "attrs": {}})
@@ -236,11 +251,12 @@ def export(src: Path, name: str, outdir: Path, fixed_hw=None, merge_heads=False)
             blob.append(0)
         tensors[k] = {"offset": len(blob), "dtype": str(arr.dtype), "shape": list(arr.shape)}
         blob += arr.tobytes()
-    graph = {"name": name, "source": str(src), "inputs": [g.input[0].name], "outputs": out_names, "nodes": out, "tensors": tensors}
+    graph = {"name": name, "source": src.relative_to(src.parent.parent).as_posix(), "inputs": [g.input[0].name], "outputs": out_names, "nodes": out, "tensors": tensors}
+    graph.update(extra)
     if head_scales:
         graph["head_scales"] = head_scales
     outdir.mkdir(parents=True, exist_ok=True)
-    (outdir / f"{name}.bin").write_bytes(bytes(blob))
+    (outdir / f"{name}.bin").write_bytes(blob)
     (outdir / f"{name}.json").write_text(json.dumps(graph, indent=1), encoding="utf-8")
     ops = {}
     for nd in out:

@@ -34,8 +34,11 @@ void rotate90(const uint8_t* src, int w, int h, std::vector<uint8_t>& dst);
 // decompression bomb limit, corrupt or truncated data): callers leave those images to Immich ML. rows_done(n), if
 // given, is called whenever the first n rows are complete (e.g. to upload them while the rest decodes). Exceptions
 // thrown by alloc or rows_done are passed on.
+// Optional pitch420 requests raw 4:2:0 strips where supported. A nonzero pitch is set before alloc;
+// each strip contains 16 Y rows (pitch bytes each), then 8 Cb and 8 Cr rows (pitch/2). The last
+// strip is padded; rows_done still counts visible rows. Zero means ordinary RGB output.
 bool decode_jpeg(const uint8_t* data, size_t size, const std::function<uint8_t*(size_t)>& alloc, int& w, int& h,
-                 const std::function<void(int)>& rows_done = nullptr);
+                 const std::function<void(int)>& rows_done = nullptr, int* pitch420 = nullptr);
 
 // True if the data starts with the PNG signature.
 bool is_png(const uint8_t* data, size_t size);

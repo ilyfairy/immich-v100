@@ -2,6 +2,8 @@
 // computed as hi*hi + hi*lo + lo*hi of an fp16 split (3xFP16 on mma.sync.m8n8k4, as in the tc2 GEMM), each k16 step in
 // a zeroed accumulator added to the FP32 sum with round-to-nearest. The [T, T] score matrix never leaves the chip.
 //
+// In packed mode the linear layers supply and consume contiguous FP16. QK and PV accumulate directly
+// into FP32; PV uses the Volta row-major B layout so V never needs a separate transpose or buffer.
 // One warp owns 32 query rows; a block of kWarps warps shares double-buffered K / V^T tiles in shared memory (the next
 // tile is fetched into registers a share per inner iteration and stored behind the compute: one barrier per tile).
 // Both A operands stay in registers: Q (split once; lane = query row = A-fragment row) and P, rebuilt from the S
@@ -17,17 +19,18 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 
 namespace k2 {
 namespace {
 
-constexpr int kWarps = 4;       // query rows per block = 32 * kWarps
+// Five warps cover 160 queries. With 729 tokens and 16 heads the packed path
+// launches 5 * 16 blocks, one per V100 SM without splitting the key range.
+template <bool Fast> constexpr int kWarps = Fast ? 5 : 4;
 constexpr int kKeys = 32;       // keys per tile
 constexpr int kKU = kKeys / 4;  // k4 units per key tile (P / V^T operands)
-constexpr int kGN = 2;          // 8-key groups per inner iteration (P V in k16 steps, as in the tc2 GEMM)
-constexpr int kIt = kKeys / (8 * kGN);  // inner iterations per tile
 
 __device__ __forceinline__ unsigned pack2(__half a, __half b) {
   return static_cast<unsigned>(__half_as_ushort(a)) | (static_cast<unsigned>(__half_as_ushort(b)) << 16);
@@ -59,36 +62,56 @@ __device__ __forceinline__ void mma3(float (&t)[8], const uint4& a, const uint4&
   mma1(t, a.z, a.w, b.x, b.y);  // Al.Bh
 }
 
+__device__ __forceinline__ void mma_row(float (&d)[8], unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
+  asm("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void check_range(float x, float y, float z, float w, int* flag) {
+  const float peak = fmaxf(fmaxf(fabsf(x), fabsf(y)), fmaxf(fabsf(z), fabsf(w)));
+  if (peak > 65000.f && flag) *flag = 1;
+}
+
 // C fragment of a 32 x 8 tile (tc2 epilogue mapping): element e is at row (e & 2) + (lane & ~2), column c_col
 __device__ __forceinline__ int c_col(int lane, int e) { return (lane & 2) + (e & 5); }
 
-template <int D>
-__global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict__ qkv, const uint4* __restrict__ ksg,
-                                                         const uint4* __restrict__ vtg, float* __restrict__ out, float2* __restrict__ ml,
-                                                         int T, int H, int kpu, int tpu, int tiles_per_split) {
+template <int D, bool Fast>
+__global__ void __launch_bounds__(32 * kWarps<Fast>) attn_tc_k(const float* __restrict__ qkv, const void* __restrict__ ksg,
+                                                         const void* __restrict__ vtg, float* __restrict__ out, float2* __restrict__ ml,
+                                                         int T, int H, int kpu, int tpu, int tiles_per_split, float scale, int* flag) {
   static_assert(D % 8 == 0, "head dim");
+  static_assert(!Fast || D == 72, "packed tiles use 18 contiguous groups of four halves per row");
+  constexpr int kGN = Fast ? 4 : 2;
+  constexpr int kIt = kKeys / (8 * kGN);
+  using Unit = std::conditional_t<Fast, uint2, uint4>;
+  constexpr int bytes = sizeof(Unit);
   constexpr int DU = D / 4;                // k4 units along the head dim
   constexpr int DG = D / 8;                // 8-column groups of O
   constexpr int JC = DG % 3 == 0 ? 3 : 2;  // O groups per P V pass (accumulator registers)
   static_assert(DG % JC == 0, "O group chunks");
-  constexpr int RK = DU * 16 + (DU % 8 == 0 ? 16 : 0);  // bytes per K row (not 0 mod 128: conflict-free fragment loads)
-  constexpr int RV = kKU * 16 + 16;        // bytes per V^T row (padded to 16 mod 128)
-  constexpr int KB = kKeys * RK, VB = D * RV;            // bytes per K / V^T tile
-  constexpr int NK = kKeys * DU, NI = NK + D * kKU;      // 16-byte items per tile (K, then V^T)
-  constexpr int PF = (NI + 32 * kWarps * kIt - 1) / (32 * kWarps * kIt);  // items per thread per inner iteration
+  constexpr int RK = DU * bytes + (DU % 8 == 0 ? bytes : 0);  // bytes per K row (not 0 mod 128: conflict-free fragment loads)
+  constexpr int RV = (kKU + 1) * bytes;        // bytes per V^T row (padded to 16 mod 128)
+  constexpr int KB = kKeys * RK, VB = Fast ? KB : D * RV;            // bytes per K / V^T tile
+  constexpr int NK = kKeys * DU, NI = NK + D * kKU;      // units per tile (K, then V or V^T)
+  constexpr int PF = (NI + 32 * kWarps<Fast> * kIt - 1) / (32 * kWarps<Fast> * kIt);  // items per thread per inner iteration
   __shared__ __align__(16) unsigned char sm[2 * (KB + VB)];  // double-buffered [key][DU] K and [dim][kKU] V^T tiles
 
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int h = blockIdx.y;
   const int ld = 3 * H * D;
-  const int row0 = blockIdx.x * 32 * kWarps + warp * 32;
+  const int row0 = blockIdx.x * 32 * kWarps<Fast> + warp * 32;
   const int qrow = row0 + lane;                         // this lane's A row
   const int brow = (lane >> 4) * 4 + (lane & 3);        // B-fragment row within an 8-row group
   const bool hi_half = (lane & 2) != 0;                 // lane holds columns 2, 3 (else 0, 1) of each k4 unit
 
   // Q row, split (rows past T are zero); K carries qs * ks
-  uint4 q[DU];
-  {
+  Unit q[DU];
+  if constexpr (Fast) {
+    const uint2* qg = reinterpret_cast<const uint2*>(qkv) + (static_cast<size_t>(qrow) * ld + h * D) / 4;
+#pragma unroll
+    for (int u = 0; u < DU; ++u) q[u] = qrow < T ? __ldg(qg + u) : make_uint2(0, 0);
+  } else {
     const float4* qg = reinterpret_cast<const float4*>(qkv + static_cast<size_t>(qrow) * ld + h * D);
 #pragma unroll
     for (int u = 0; u < DU; ++u) {
@@ -97,8 +120,8 @@ __global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict
       q[u] = split4(v.x, v.y, v.z, v.w);
     }
   }
-  const uint4* kg = ksg + static_cast<size_t>(h) * T * kpu;
-  const uint4* vg = vtg + static_cast<size_t>(h) * D * tpu;
+  const Unit* kg = Fast ? nullptr : static_cast<const Unit*>(ksg) + static_cast<size_t>(h) * T * kpu;
+  const Unit* vg = Fast ? nullptr : static_cast<const Unit*>(vtg) + static_cast<size_t>(h) * D * tpu;
 
   float o[DG][8];
 #pragma unroll
@@ -111,10 +134,14 @@ __global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict
   // key range of this split (blockIdx.z); with several splits `out` holds per-split O / l and ml the (max, sum) of
   // each row, combined by attn_merge_k
   const int kbeg = blockIdx.z * tiles_per_split * kKeys, kend = min(T, kbeg + tiles_per_split * kKeys);
-  // item n of the tile at key k0: 16 bytes of K (n < NK) or V^T, zero past the ends
-  auto fetch = [&](int k0, int n) -> uint4 {
-    uint4 v = make_uint4(0u, 0u, 0u, 0u);
-    if (n < NK) {
+  // Four elements of K followed by V (packed) or V^T (split); zero-fill tails.
+  auto fetch = [&](int k0, int n) -> Unit {
+    Unit v{};
+    if constexpr (Fast) {
+      const int token = k0 + (n % NK) / DU;
+      const int offset = (1 + n / NK) * H * DU + h * DU + n % DU;
+      if (n < NI && token < T) v = __ldg(reinterpret_cast<const uint2*>(qkv) + static_cast<size_t>(token) * (ld / 4) + offset);
+    } else if (n < NK) {
       const int r = n / DU, key = k0 + r;
       if (key < T) v = __ldg(kg + static_cast<size_t>(key) * kpu + (n - r * DU));
     } else if (n < NI) {
@@ -123,16 +150,18 @@ __global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict
     }
     return v;
   };
-  auto place = [&](unsigned char* buf, int n, const uint4& v) {
-    if (n < NK) {
+  auto place = [&](unsigned char* buf, int n, const Unit& v) {
+    if constexpr (Fast) {
+      if (n < NI) reinterpret_cast<Unit*>(buf)[n] = v;
+    } else if (n < NK) {
       const int r = n / DU;
-      *reinterpret_cast<uint4*>(buf + r * RK + (n - r * DU) * 16) = v;
+      *reinterpret_cast<Unit*>(buf + r * RK + (n - r * DU) * bytes) = v;
     } else if (n < NI) {
       const int m = n - NK;
-      *reinterpret_cast<uint4*>(buf + KB + (m / kKU) * RV + (m % kKU) * 16) = v;
+      *reinterpret_cast<Unit*>(buf + KB + (m / kKU) * RV + (m % kKU) * bytes) = v;
     }
   };
-  for (int n = tid; n < NI; n += 32 * kWarps) place(sm, n, fetch(kbeg, n));
+  for (int n = tid; n < NI; n += 32 * kWarps<Fast>) place(sm, n, fetch(kbeg, n));
   __syncthreads();
   int buf = 0;
   for (int k0 = kbeg; k0 < kend; k0 += kKeys, buf ^= 1) {
@@ -145,10 +174,10 @@ __global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict
 #pragma unroll 1
     for (int g = 0; g < ng; ++g) {
       const int kk = k0 + g * 8 * kGN;
-      uint4 pf[PF];
+      Unit pf[PF];
       if (more) {
 #pragma unroll
-        for (int c = 0; c < PF; ++c) pf[c] = fetch(k0 + kKeys, (g * PF + c) * 32 * kWarps + tid);
+        for (int c = 0; c < PF; ++c) pf[c] = fetch(k0 + kKeys, (g * PF + c) * 32 * kWarps<Fast> + tid);
       }
       // S = Q K^T for 32 rows x 8 kGN keys, k16 steps in zeroed accumulators
       float s[kGN][8];
@@ -161,13 +190,24 @@ __global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict
 #pragma unroll
           for (int c = 0; c < 4; ++c) {
             if (u0 + c >= DU) break;
-            const uint4 b = *reinterpret_cast<const uint4*>(kb + (u0 + c) * 16);
-            if (c == 0) mma3<true>(t, q[u0], b);
+            const Unit b = *reinterpret_cast<const Unit*>(kb + (u0 + c) * bytes);
+            if constexpr (Fast) {
+              if (u0 + c == 0) mma0(s[jg], q[0].x, q[0].y, b.x, b.y);
+              else mma1(s[jg], q[u0 + c].x, q[u0 + c].y, b.x, b.y);
+            } else if (c == 0) mma3<true>(t, q[u0], b);
             else mma3<false>(t, q[u0 + c], b);
           }
+          if constexpr (!Fast) {
 #pragma unroll
-          for (int e = 0; e < 8; ++e) s[jg][e] = u0 == 0 ? t[e] : s[jg][e] + t[e];
+            for (int e = 0; e < 8; ++e) s[jg][e] = u0 == 0 ? t[e] : s[jg][e] + t[e];
+          }
         }
+      }
+      if constexpr (Fast) {
+#pragma unroll
+        for (int jg = 0; jg < kGN; ++jg)
+#pragma unroll
+          for (int e = 0; e < 8; ++e) s[jg][e] *= scale;
       }
       // online softmax on the C fragments (element e belongs to this lane's row (e >> 1) & 1)
       if (kk + 8 * kGN > T) {
@@ -202,7 +242,8 @@ __global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict
       for (int jg = 0; jg < kGN; ++jg)
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-          s[jg][e] = expf(s[jg][e] - m_run[(e >> 1) & 1]);
+          const float z = s[jg][e] - m_run[(e >> 1) & 1];
+          s[jg][e] = Fast ? __expf(z) : expf(z);
           l_run[(e >> 1) & 1] += s[jg][e];
         }
       // P as A fragments. k4 unit u = group u / 2, elements (u & 1) * 4 + 0..3: the column pair (lane & 2) + {0, 1} of
@@ -222,7 +263,7 @@ __global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict
         p[u] = hi_half ? make_uint4(hx, hk, lx, lk) : make_uint4(hk, hx, lk, lx);
       }
       // O += P V (k = 8 kGN in zeroed accumulators)
-      const unsigned char* vb = Vt + brow * RV + g * 32 * kGN;
+      const unsigned char* vb = Vt + brow * RV + g * 2 * bytes * kGN;
 #pragma unroll
       for (int j0 = 0; j0 < DG; j0 += JC) {
         float t[JC][8];
@@ -230,18 +271,27 @@ __global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict
         for (int c = 0; c < 2 * kGN; ++c)
 #pragma unroll
           for (int jj = 0; jj < JC; ++jj) {
-            const uint4 b = *reinterpret_cast<const uint4*>(vb + (j0 + jj) * 8 * RV + c * 16);
-            if (c == 0) mma3<true>(t[jj], p[0], b);
-            else mma3<false>(t[jj], p[c], b);
+            if constexpr (Fast) {
+              // m8n8k4 row.row B: lane % 4 selects a token; each half warp loads four channels.
+              const int row = g * 8 * kGN + c * 4 + (lane & 3);
+              const uint2 b = reinterpret_cast<const uint2*>(Vt)[row * DU + 2 * (j0 + jj) + (lane >> 4)];
+              mma_row(o[j0 + jj], p[c].x, p[c].y, b.x, b.y);
+            } else {
+              const uint4 b = *reinterpret_cast<const uint4*>(vb + (j0 + jj) * 8 * RV + c * bytes);
+              if (c == 0) mma3<true>(t[jj], p[0], b);
+              else mma3<false>(t[jj], p[c], b);
+            }
           }
+        if constexpr (!Fast) {
 #pragma unroll
-        for (int jj = 0; jj < JC; ++jj)
+          for (int jj = 0; jj < JC; ++jj)
 #pragma unroll
-          for (int e = 0; e < 8; ++e) o[j0 + jj][e] += t[jj][e];
+            for (int e = 0; e < 8; ++e) o[j0 + jj][e] += t[jj][e];
+        }
       }
       if (more) {
 #pragma unroll
-        for (int c = 0; c < PF; ++c) place(nxt, (g * PF + c) * 32 * kWarps + tid, pf[c]);
+        for (int c = 0; c < PF; ++c) place(nxt, (g * PF + c) * 32 * kWarps<Fast> + tid, pf[c]);
       }
     }
     __syncthreads();  // next tile in place, this one free
@@ -269,6 +319,15 @@ __global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict
     float* orow = og + static_cast<size_t>(row) * H * D;
 #pragma unroll
     for (int j = 0; j < DG; ++j) {
+      if (Fast && !ml) {
+        const float x = o[j][2 * r] * inv[r], y = o[j][2 * r + 1] * inv[r];
+        const float z = o[j][4 + 2 * r] * inv[r], w = o[j][5 + 2 * r] * inv[r];
+        check_range(x, y, z, w, flag);
+        auto dst = reinterpret_cast<__half2*>(out) + (orow - out) / 2 + j * 4;
+        dst[0] = __floats2half2_rn(x, y);
+        dst[2] = __floats2half2_rn(z, w);
+        continue;
+      }
       *reinterpret_cast<float2*>(orow + j * 8) = make_float2(o[j][2 * r] * inv[r], o[j][2 * r + 1] * inv[r]);
       *reinterpret_cast<float2*>(orow + j * 8 + 4) = make_float2(o[j][4 + 2 * r] * inv[r], o[j][5 + 2 * r] * inv[r]);
     }
@@ -277,7 +336,7 @@ __global__ void __launch_bounds__(32 * kWarps) attn_tc_k(const float* __restrict
 
 // out[row, :] = sum over splits of w_s O_s, w_s = l_s exp(m_s - M) / sum_s' l_s' exp(m_s' - M)
 __global__ void attn_merge_k(const float4* __restrict__ part, const float2* __restrict__ ml, float4* __restrict__ out, int T, int H, int D4,
-                             int splits) {
+                             int splits, bool packed, int* flag) {
   const int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;  // [row][h][d4]
   const int64_t n = static_cast<int64_t>(T) * H * D4;
   if (i >= n) return;
@@ -294,21 +353,26 @@ __global__ void attn_merge_k(const float4* __restrict__ part, const float2* __re
     acc.x += w * o.x; acc.y += w * o.y; acc.z += w * o.z; acc.w += w * o.w;
   }
   const float inv = 1.f / wsum;
-  out[i] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+  if (packed) {
+    const float x = acc.x * inv, y = acc.y * inv, z = acc.z * inv, w = acc.w * inv;
+    check_range(x, y, z, w, flag);
+    reinterpret_cast<__half2*>(out)[2 * i] = __floats2half2_rn(x, y);
+    reinterpret_cast<__half2*>(out)[2 * i + 1] = __floats2half2_rn(z, w);
+  } else out[i] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
 }
 
 // Key splits per query tile: fewest (waves x (tiles per split + fixed cost of a block)), the fixed cost being the
 // Q load, the first tile, the output and the merge (about 3 tiles' worth, measured on CLIP T = 729)
-template <int D>
+template <int D, bool Fast>
 int pick_splits(int T, int H) {
   static const int slots = [] {  // blocks the device runs at once
     int dev = 0, sms = 0, per = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, attn_tc_k<D>, 32 * kWarps, 0);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, attn_tc_k<D, Fast>, 32 * kWarps<Fast>, 0);
     return std::max(1, sms * per);
   }();
-  const int tiles = (T + kKeys - 1) / kKeys, qb = (T + 32 * kWarps - 1) / (32 * kWarps);
+  const int tiles = (T + kKeys - 1) / kKeys, qb = (T + 32 * kWarps<Fast> - 1) / (32 * kWarps<Fast>);
   int best = 1;
   long long best_cost = -1;
   for (int sp = 1; sp <= 8 && sp <= tiles; ++sp) {
@@ -319,19 +383,19 @@ int pick_splits(int T, int H) {
   return best;
 }
 
-template <int D>
-void launch(const float* qkv, const void* ks, const void* vt, float* out, void* ws, int splits, int T, int H, int kp, int tp, cudaStream_t s) {
-  if (splits <= 0) splits = pick_splits<D>(T, H);
+template <int D, bool Fast>
+void launch(const float* qkv, const void* ks, const void* vt, float* out, void* ws, int splits, int T, int H, int kp, int tp, cudaStream_t s, float scale = 1.f, int* flag = nullptr) {
+  if (splits <= 0) splits = pick_splits<D, Fast>(T, H);
   const int tiles = (T + kKeys - 1) / kKeys, tps = (tiles + splits - 1) / splits;
   splits = (tiles + tps - 1) / tps;
-  dim3 grid((T + 32 * kWarps - 1) / (32 * kWarps), H, splits);
+  dim3 grid((T + 32 * kWarps<Fast> - 1) / (32 * kWarps<Fast>), H, splits);
   float* part = splits > 1 ? static_cast<float*>(ws) : out;
   float2* ml = splits > 1 ? reinterpret_cast<float2*>(part + static_cast<size_t>(splits) * T * H * D) : nullptr;
-  attn_tc_k<D><<<grid, 32 * kWarps, 0, s>>>(qkv, static_cast<const uint4*>(ks), static_cast<const uint4*>(vt), part, ml, T, H, kp / 4, tp / 4, tps);
+  attn_tc_k<D, Fast><<<grid, 32 * kWarps<Fast>, 0, s>>>(qkv, ks, vt, part, ml, T, H, kp / 4, tp / 4, tps, scale, flag);
   if (splits > 1) {
     const int64_t n = static_cast<int64_t>(T) * H * D / 4;
     attn_merge_k<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(reinterpret_cast<const float4*>(part), ml, reinterpret_cast<float4*>(out), T, H,
-                                                                       D / 4, splits);
+                                                                       D / 4, splits, Fast, flag);
   }
 }
 
@@ -347,10 +411,14 @@ size_t attention_tc_workspace(int splits, int T, int H, int D) {
 void attention_tc(const float* qkv, const void* ks, const void* vt, float* out, void* ws, int splits, int T, int H, int D, int kp, int tp,
                   cudaStream_t s) {
   switch (D) {
-    case 72: launch<72>(qkv, ks, vt, out, ws, splits, T, H, kp, tp, s); break;
-    case 64: launch<64>(qkv, ks, vt, out, ws, splits, T, H, kp, tp, s); break;
+    case 72: launch<72, false>(qkv, ks, vt, out, ws, splits, T, H, kp, tp, s); break;
+    case 64: launch<64, false>(qkv, ks, vt, out, ws, splits, T, H, kp, tp, s); break;
     default: throw std::runtime_error("attention_tc: head dim " + std::to_string(D));
   }
+}
+
+void attention_packed(const void* qkv, void* out, void* ws, int splits, int T, int H, float scale, int* flag, cudaStream_t s) {
+  launch<72, true>(static_cast<const float*>(qkv), nullptr, nullptr, static_cast<float*>(out), ws, splits, T, H, 0, 0, s, scale, flag);
 }
 
 }  // namespace k2

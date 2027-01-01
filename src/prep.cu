@@ -221,6 +221,16 @@ void perspective_crops(const uint8_t* rgb, int w, int h, const CropBox* boxes, i
   perspective_k<<<static_cast<unsigned>((total_pix + 255) / 256), 256, 0, s>>>(rgb, w, h, boxes, n, total_pix, crops);
 }
 
+__global__ void fill_canvas_k(float* dst, size_t count, float value) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) dst[i] = value;
+}
+
+void fill_canvas(float* dst, size_t count, float value, cudaStream_t s) {
+  if (value == 0.f) cudaMemsetAsync(dst, 0, count * sizeof(float), s);
+  else if (count) fill_canvas_k<<<static_cast<unsigned>((count + 255) / 256), 256, 0, s>>>(dst, count, value);
+}
+
 void resize_crops(const uint8_t* crops, const CropBox* boxes, const int* tabs, int n, long long total_opix, float* out, cudaStream_t s) {
   if (!n || !total_opix) return;
   resize_k<<<static_cast<unsigned>((total_opix + 255) / 256), 256, 0, s>>>(crops, boxes, tabs, n, total_opix, out);
@@ -238,6 +248,36 @@ __global__ void db_mask_k(const float* __restrict__ p, int ldp, int cw, int ch, 
 void db_mask(const float* p, int ldp, int cw, int ch, float th, uint8_t* m, cudaStream_t s) {
   if (cw <= 0 || ch <= 0) return;
   db_mask_k<<<dim3((cw + 255) / 256, ch), 256, 0, s>>>(p, ldp, cw, ch, th, m);
+}
+
+// JPEG 4:2:0 uses centered chroma. Sample a 3:1 triangle on each axis, with edge
+// replication and alternating rounding bias to match libjpeg's fancy upsampler.
+__device__ __forceinline__ int chroma420(const uint8_t* plane, int pitch, int x, int y, int w, int h) {
+  const int u = x / 2, v = y / 2;
+  const int nx = min((w - 1) / 2, max(0, u + ((x & 1) ? 1 : -1)));
+  const int ny = min((h - 1) / 2, max(0, v + ((y & 1) ? 1 : -1)));
+  const uint8_t* a = plane + (v / 8) * 24 * pitch + (v % 8) * (pitch / 2);
+  const uint8_t* b = plane + (ny / 8) * 24 * pitch + (ny % 8) * (pitch / 2);
+  return ((9 * a[u] + 3 * (a[nx] + b[u]) + b[nx] + 8 - (x & 1)) >> 4) - 128;
+}
+
+__global__ void jpeg420_rgb_k(const uint8_t* __restrict__ src, uint8_t* __restrict__ rgb, int w, int h, int pitch) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= w || y >= h) return;
+  const int luma = src[(y / 16 * 24 + y % 16) * pitch + x];
+  const int cb = chroma420(src + 16 * pitch, pitch, x, y, w, h);
+  const int cr = chroma420(src + 20 * pitch, pitch, x, y, w, h);
+  const int r = luma + ((91881 * cr + 32768) >> 16);
+  const int g = luma + ((32768 - 22554 * cb - 46802 * cr) >> 16);
+  const int b = luma + ((116130 * cb + 32768) >> 16);
+  uint8_t* dst = rgb + (y * w + x) * 3;
+  dst[0] = min(255, max(0, r));
+  dst[1] = min(255, max(0, g));
+  dst[2] = min(255, max(0, b));
+}
+
+void jpeg420_rgb(const uint8_t* src, uint8_t* rgb, int w, int h, int pitch, cudaStream_t stream) {
+  jpeg420_rgb_k<<<dim3((w + 31) / 32, (h + 7) / 8), dim3(32, 8), 0, stream>>>(src, rgb, w, h, pitch);
 }
 
 __global__ void clip_normalize_k(const uint8_t* rgb, float* out, int n) {

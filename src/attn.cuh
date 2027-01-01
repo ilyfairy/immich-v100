@@ -12,5 +12,7 @@ bool attention_tc_supported(int head_dim);
 size_t attention_tc_workspace(int splits, int T, int H, int D);
 void attention_tc(const float* qkv, const void* ks, const void* vt, float* out, void* ws, int splits, int T, int H, int D, int kp, int tp,
                   cudaStream_t s);
+// SigLIP D=72: contiguous FP16 input [T,3,H,72] and output [T,H,72]. No K/V temporary.
+void attention_packed(const void* qkv, void* out, void* ws, int splits, int T, int H, float scale, int* flag, cudaStream_t s);
 
 }  // namespace k2

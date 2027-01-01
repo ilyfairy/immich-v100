@@ -277,7 +277,8 @@ void jpeg_emit(j_common_ptr c, int level) {  // warnings are ignored as in Pillo
 
 // The libjpeg part. Fatal errors leave through longjmp: nothing with a destructor lives in this frame and no C++
 // exception crosses it (alloc returns null and rows_done false instead of throwing).
-template <class Alloc, class Rows> bool decode(const uint8_t* data, size_t size, Alloc& alloc, Rows& rows_done, int& w, int& h) {
+template <class Alloc, class Rows>
+bool decode(const uint8_t* data, size_t size, Alloc& alloc, Rows& rows_done, int& w, int& h, int* pitch420) {
   jpeg_decompress_struct ci;
   JpegErr err;
   ci.err = jpeg_std_error(&err.pub);
@@ -297,10 +298,39 @@ template <class Alloc, class Rows> bool decode(const uint8_t* data, size_t size,
     jpeg_destroy_decompress(&ci);
     return false;
   }
-  ci.out_color_space = JCS_RGB;
+  // IDCT stays in libjpeg. Only hand the common 2x2:1x1:1x1 layout to the CUDA upsampler.
+  const bool raw = pitch420 && ci.jpeg_color_space == JCS_YCbCr && ci.num_components == 3 &&
+                   ci.image_width >= 16 && ci.image_height >= 16 && ci.data_precision == 8 &&
+                   ci.comp_info[0].h_samp_factor == 2 && ci.comp_info[0].v_samp_factor == 2 &&
+                   ci.comp_info[1].h_samp_factor == 1 && ci.comp_info[1].v_samp_factor == 1 &&
+                   ci.comp_info[2].h_samp_factor == 1 && ci.comp_info[2].v_samp_factor == 1;
+  if (raw) ci.raw_data_out = TRUE;
+  else ci.out_color_space = JCS_RGB;
   jpeg_start_decompress(&ci);
   w = static_cast<int>(ci.output_width);
   h = static_cast<int>(ci.output_height);
+  if (raw) {
+    const int pitch = (w + 15) & ~15;
+    *pitch420 = pitch;
+    const size_t strip = static_cast<size_t>(pitch) * 24;
+    uint8_t* hp = err.eof ? nullptr : alloc(strip * ((h + 15) / 16));
+    bool ok = hp != nullptr;
+    while (ok && ci.output_scanline < ci.output_height) {
+      uint8_t* base = hp + (ci.output_scanline / 16) * strip;
+      JSAMPROW y[16], cb[8], cr[8];
+      JSAMPARRAY planes[] = {y, cb, cr};
+      for (int i = 0; i < 16; ++i) y[i] = base + i * pitch;
+      for (int i = 0; i < 8; ++i) {
+        cb[i] = base + 16 * pitch + i * (pitch / 2);
+        cr[i] = base + 20 * pitch + i * (pitch / 2);
+      }
+      ok = jpeg_read_raw_data(&ci, planes, 16) == 16 && !err.eof &&
+           rows_done(std::min(h, static_cast<int>(ci.output_scanline)));
+    }
+    if (ok) jpeg_finish_decompress(&ci);
+    jpeg_destroy_decompress(&ci);
+    return ok;
+  }
   const size_t row = static_cast<size_t>(w) * 3;
   uint8_t* hp = err.eof ? nullptr : alloc(row * h);
   bool ok = hp != nullptr;
@@ -322,7 +352,8 @@ template <class Alloc, class Rows> bool decode(const uint8_t* data, size_t size,
 }  // namespace
 
 bool decode_jpeg(const uint8_t* data, size_t size, const std::function<uint8_t*(size_t)>& alloc, int& w, int& h,
-                 const std::function<void(int)>& rows_done) {
+                 const std::function<void(int)>& rows_done, int* pitch420) {
+  if (pitch420) *pitch420 = 0;
   if (size < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
   std::exception_ptr thrown;  // an exception of a callback: kept until libjpeg is cleaned up
   auto safe_alloc = [&](size_t n) noexcept -> uint8_t* {
@@ -342,7 +373,7 @@ bool decode_jpeg(const uint8_t* data, size_t size, const std::function<uint8_t*(
       return false;
     }
   };
-  const bool ok = decode(data, size, safe_alloc, safe_rows, w, h);
+  const bool ok = decode(data, size, safe_alloc, safe_rows, w, h, pitch420);
   if (thrown) std::rethrow_exception(thrown);
   return ok;
 }

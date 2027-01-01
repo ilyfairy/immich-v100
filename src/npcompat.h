@@ -28,8 +28,8 @@ inline float numpy_sum(const float* a, int64_t n) {
   return numpy_sum(a, n2) + numpy_sum(a + n2, n - n2);
 }
 
-// A function of numpy's own OpenBLAS (libscipy_openblas64_*.dll: ILP64, "scipy_" prefix and "64_" suffix, e.g.
-// "scipy_dgesdd64_"), found via IV100_LAPACK_DLL (a file or a directory) or next to this module; nullptr when the
+// A function of numpy's own OpenBLAS (ILP64, "scipy_" prefix and "64_" suffix, e.g. "scipy_dgesdd64_"),
+// found via IV100_LAPACK_DLL (or next to the Windows module); nullptr when the
 // library is not there (callers fall back to their own arithmetic). numpy's BLAS / LAPACK kernels decide roundings
 // (DYNAMIC_ARCH), so calling the same library is what makes the results bit-exact.
 void* numpy_blas_symbol(const char* name);

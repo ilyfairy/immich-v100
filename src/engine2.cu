@@ -167,6 +167,7 @@ struct Node {
   // ConvFused: in = {x, w[, scale]}, prog_in = value per epilogue slot (-1 = the convolution result)
   cg::Epilogue epi;
   int cfg = -1, loader = 0;
+  const cg::Tc2Config* clip_tile = nullptr;
   bool pro = false;
   bool tc = false;  // tensor-core 3xFP16 kernel tc2 (cfg indexes cg::kTc2Configs)
   std::vector<int> prog_in2;  // FULLS slots: the per-(image, channel) scale value (also listed in `in` for liveness)
@@ -178,7 +179,7 @@ struct Node {
 
 // tc2 configuration of a lowered ConvFused / GemmFused node (its precision tier applied)
 cg::Tc2Config tc2_config(const Node& n) {
-  cg::Tc2Config c = n.prec ? cg::kTc2PConfigs[n.cfg] : cg::kTc2Configs[n.cfg];
+  cg::Tc2Config c = n.clip_tile ? *n.clip_tile : (n.prec ? cg::kTc2PConfigs[n.cfg] : cg::kTc2Configs[n.cfg]);
   c.prec = n.prec;
   c.ks = n.ks;
   return c;
@@ -199,6 +200,7 @@ struct ModelData {
   struct Split { void* hi = nullptr; float* un = nullptr; int kp = 0; };
   std::mutex split_mu;
   std::map<int, Split> split;
+  std::map<int, Split> packed16;  // [Kp/32][N][32], independent of the legacy W16 cache
   std::map<int, Split> split16;  // fp16 hi only, [N][Kp / 8][hi8] (the W16 tier)
   // fp32 device copies of weights only used through their split (released by Engine2::release_split_weights) are
   // read back from the weights file (MatMul [K, N]: the file layout; convolutions: permuted to KRSC again) when a
@@ -235,7 +237,7 @@ struct ModelData {
   ~ModelData() {
     for (auto& v : vals)
       if (v.weight && v.wptr) cudaFree(v.wptr);
-    for (auto* m : {&split, &split16})
+    for (auto* m : {&split, &split16, &packed16})
       for (auto& [v, sp] : *m) { cudaFree(sp.hi); cudaFree(sp.un); }
   }
 };
@@ -320,6 +322,7 @@ struct Engine2::Impl {
   bool fp16 = false;
   bool fused_argmax = false;
   bool gemm_tc = false;
+  bool parallel_gemm = false;
   int gemm_prec = 0;  // tc2 precision tier of the GemmFused linear layers
   bool tc = false;
   int* ext_ovf = nullptr;  // shared overflow flag (not owned)
@@ -357,10 +360,11 @@ struct Engine2::Impl {
   int* ovf_flag = nullptr;          // set by tensor-core kernels when an input exceeds the fp16 range (plan_allocs)
   ModelData::Split split_weights(int v, int N, int K, bool kn = false, bool hi_only = false) {
     std::lock_guard<std::mutex> lk(model->split_mu);
-    auto& sp = (hi_only ? model->split16 : model->split)[v];
+    const bool tiled = kn && hi_only && gemm_prec == cg::kPackedGemm;
+    auto& sp = (tiled ? model->packed16 : hi_only ? model->split16 : model->split)[v];
     // interleaved hi/lo, every output channel scaled to max |w| in [2^11, 2^12) so lo stays out of the fp16 subnormals
     // (the same exact power-of-two scaling for the hi-only form)
-    if (!sp.hi) cg::tc2_split_weights(static_cast<const float*>(vals[v].wptr), N, K, &sp.hi, &sp.kp, 12, &sp.un, kn, hi_only);
+    if (!sp.hi) cg::tc2_split_weights(static_cast<const float*>(vals[v].wptr), N, K, &sp.hi, &sp.kp, 12, &sp.un, kn, hi_only, tiled);
     return sp;
   }
   std::vector<std::function<void()>> steps;
@@ -1787,7 +1791,19 @@ void Engine2::prepare(const Shape& input_shape, bool keep_all) {
         if (u.size() != 1 || gouts.count(v) || !prod.count(v)) continue;
         Node& pn = L[prod[v]];
         const bool ln = pn.op == "LayerNorm" && c.op == "GemmFused" && !P.fp16 && P.vals[v].shape.back() % 4 == 0;
-        if (!ln && (pn.op != c.op || !pn.tc || pn.dw || pn.out.size() != 1 || pn.ks > 1)) continue;
+        // Pack the entire QKV -> attention -> projection chain or none of it. Each intermediate
+        // must be private to its consumer so no other node can observe the changed layout.
+        const bool attn = pn.op == "Attention" && c.prec == cg::kPackedGemm && P.tc &&
+                          attr<int64_t>(pn.attrs, "head_dim", 0) == 72 &&
+                          !std::getenv("IV100_NO_FUSED_ATTN") && !std::getenv("IV100_ATTN_CUBLAS");
+        if (attn) {
+          const int qkv = pn.in[0];
+          if (uses[qkv].size() != 1 || gouts.count(qkv) || !prod.count(qkv)) continue;
+          Node& q = L[prod[qkv]];
+          if (q.op != "GemmFused" || q.prec != cg::kPackedGemm || q.ks > 1 || q.out.size() != 1) continue;
+          q.split_out = true;
+        }
+        if (!ln && !attn && (pn.op != c.op || !pn.tc || pn.dw || pn.out.size() != 1 || pn.ks > 1)) continue;
         if (c.op == "ConvFused" && P.vals[v].shape.size() != 4) continue;
         pn.split_out = true;
         c.loader = cg::kGemmSplit;
@@ -1797,6 +1813,15 @@ void Engine2::prepare(const Shape& input_shape, bool keep_all) {
         const bool gm = c.op == "GemmFused";  // weights [K, N]
         const int K = static_cast<int>(gm ? ws[0] : xs[1]), N = static_cast<int>(gm ? ws[1] : ws[0]);
         const int M = static_cast<int>(gm ? numel(xs) / K : xs[0] * xs[2] * xs[3]);
+        if (gm && c.prec == cg::kPackedGemm && M == 729) {
+          // Only the four repeated linears in a SigLIP block. The pooling head and other
+          // shapes retain their own tuning. Do not reuse an isolated timing for concurrent work.
+          if (K == 1152 && N == 3456) c.clip_tile = P.parallel_gemm ? &cg::kClipWide : &cg::kClipQuery;
+          if (K == 1152 && N == 1152) c.clip_tile = P.parallel_gemm ? &cg::kClipParallel : &cg::kClipReduce;
+          if (K == 1152 && N == 4304) c.clip_tile = P.parallel_gemm ? &cg::kClipParallel : &cg::kClipExpand;
+          if (K == 4304 && N == 1152) c.clip_tile = P.parallel_gemm ? &cg::kClipNarrow : &cg::kClipReduce;
+          if (c.clip_tile) continue;
+        }
         std::ostringstream key;
         // tc2ps4: tc2ps entries predate the late-store configurations
         if (gm && c.prec) key << "gemmpsp" << c.prec << "_" << M << "_" << N << "_" << K;
@@ -2433,7 +2458,7 @@ void Engine2::prepare(const Shape& input_shape, bool keep_all) {
       int src = in[0], gv = in[1], bv = in[2];
       P.steps.push_back([pp, src, gv, bv, o, rows, cols, eps, st] {
         k2::layernorm_split(static_cast<const float*>(pp->ptr(src)), pp->ptr(o), rows, static_cast<int>(cols), eps, static_cast<float*>(pp->ptr(gv)),
-                            static_cast<float*>(pp->ptr(bv)), pp->ovf_flag, st);
+                            static_cast<float*>(pp->ptr(bv)), pp->ovf_flag, st, pp->gemm_prec == cg::kPackedGemm);
       });
     } else if (op == "LayerNorm") {
       const Value& x = P.vals[in[0]];
@@ -2593,22 +2618,28 @@ void Engine2::prepare(const Shape& input_shape, bool keep_all) {
       const float alpha = static_cast<float>(attr<double>(n.attrs, "q_scale", 1.0) * attr<double>(n.attrs, "k_scale", 1.0));
       if (X.half) throw std::runtime_error("Attention: fp32 only");
       if (P.tc && k2::attention_tc_supported(D) && !std::getenv("IV100_NO_FUSED_ATTN") && !std::getenv("IV100_ATTN_CUBLAS")) {
-        // fused on tensor cores: K * qs * ks and V^T pre-split, S and P stay on chip
+        // Packed attention consumes QKV directly. The high-precision path prepares scaled K and transposed V.
         const int Ti = static_cast<int>(T), kp = (D + 15) / 16 * 16, tp = (Ti + 15) / 16 * 16;
-        const float scale = static_cast<float>(attr<double>(n.attrs, "q_scale", 1.0) * attr<double>(n.attrs, "k_scale", 1.0));
-        const size_t kbytes = static_cast<size_t>(H) * Ti * kp * 4, vbytes = static_cast<size_t>(H) * D * tp * 4;
+        const bool packed = n.split_out;
+        const size_t kbytes = packed ? 0 : static_cast<size_t>(H) * Ti * kp * 4;
+        const size_t vbytes = packed ? 0 : static_cast<size_t>(H) * D * tp * 4;
         const char* sp = std::getenv("IV100_ATTN_SPLIT");
         const int splits = sp ? std::max(1, std::atoi(sp)) : 0;  // 0: automatic
         ws_need = std::max(ws_need, kbytes + vbytes + k2::attention_tc_workspace(splits, Ti, H, D));
         const int src = in[0];
-        P.steps.push_back([pp, src, o, B, Ti, H, D, kp, tp, scale, kbytes, vbytes, splits, st] {
+        P.steps.push_back([pp, src, o, B, Ti, H, D, kp, tp, scale = alpha, kbytes, vbytes, splits, st, packed] {
           char* ws = static_cast<char*>(pp->workspace);
+          const int64_t stride = static_cast<int64_t>(Ti) * H * D / (packed ? 2 : 1);  // in float-sized units
           for (int64_t b = 0; b < B; ++b) {
-            const float* q = static_cast<const float*>(pp->ptr(src)) + b * Ti * 3 * H * D;
-            k2::attn_split_k(q, ws, Ti, H, D, kp, scale, pp->ovf_flag, st);
-            k2::attn_split_vt(q, ws + kbytes, Ti, H, D, tp, pp->ovf_flag, st);
-            k2::attention_tc(q, ws, ws + kbytes, static_cast<float*>(pp->ptr(o)) + b * Ti * H * D, ws + kbytes + vbytes, splits, Ti, H, D, kp, tp,
-                             st);
+            const float* q = static_cast<const float*>(pp->ptr(src)) + b * 3 * stride;
+            float* dst = static_cast<float*>(pp->ptr(o)) + b * stride;
+            if (packed) {
+              k2::attention_packed(q, dst, ws, splits, Ti, H, scale, pp->ovf_flag, st);
+            } else {
+              k2::attn_split_k(q, ws, Ti, H, D, kp, scale, pp->ovf_flag, st);
+              k2::attn_split_vt(q, ws + kbytes, Ti, H, D, tp, pp->ovf_flag, st);
+              k2::attention_tc(q, ws, ws + kbytes, dst, ws + kbytes + vbytes, splits, Ti, H, D, kp, tp, st);
+            }
           }
         });
         goto attention_done;
@@ -2870,8 +2901,14 @@ int* Engine2::padskip_params() const { return p_->pskip; }
 bool Engine2::padskip_exact() const { return p_->pskip_exact; }
 void Engine2::set_tune_width(int w) { p_->tune_w = w; }
 void Engine2::set_split_k(bool on) { p_->split_k = on; }
-void Engine2::set_gemm_tc(bool on) { p_->gemm_tc = on; }
-void Engine2::set_gemm_prec(int prec) { p_->gemm_prec = prec; }
+void Engine2::set_gemm_tc(bool on, bool parallel) {
+  p_->gemm_tc = on;
+  p_->parallel_gemm = parallel;
+}
+void Engine2::set_gemm_prec(int prec) {
+  if (prec < 0 || prec > 4) throw std::invalid_argument("CLIP GEMM precision must be 0..4");
+  p_->gemm_prec = prec == 4 ? cg::kPackedGemm : prec;
+}
 size_t Engine2::release_split_weights() {
   auto& P = *p_;
   if (!P.model) return 0;
@@ -2882,7 +2919,8 @@ size_t Engine2::release_split_weights() {
   for (const Node& n : P.L) {
     if (n.op != "GemmFused" && !(n.op == "ConvFused" && n.tc)) continue;
     const int v = n.in[1];
-    if (m.fp32_refs[v] > 0 || !m.woff.count(v) || !(n.prec & 1 ? m.split16 : m.split).count(v)) continue;
+    const auto& weights = n.prec == cg::kPackedGemm ? m.packed16 : (n.prec & 1 ? m.split16 : m.split);
+    if (m.fp32_refs[v] > 0 || !m.woff.count(v) || !weights.count(v)) continue;
     if (m.vals[v].wptr) {
       cudaFree(m.vals[v].wptr);
       m.vals[v].wptr = nullptr;

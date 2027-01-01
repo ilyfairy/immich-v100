@@ -1,4 +1,4 @@
-// C API of immich_v100.dll: Immich-compatible OCR (PP-OCRv6 medium), CLIP visual embeddings
+// C API of the immich_v100 shared library: Immich-compatible OCR (PP-OCRv6 medium), CLIP visual embeddings
 // (nllb-clip-large-siglip__v1) and facial recognition (antelopev2) on the GPU.
 #pragma once
 #include <stddef.h>
@@ -19,6 +19,10 @@ IV100_API void* iv100_create(const char* models_dir, int precision, char* err, i
 // let Immich ML do it), 2 on error; for 1 and 2 *out_json holds the message. Free with iv100_free.
 IV100_API int iv100_run(void* handle, const uint8_t* data, size_t size, int max_resolution, float det_min_score,
                         float rec_min_score, char** out_json, size_t* out_len);
+// The *_rgb variants accept color-managed, interleaved RGB8 in sRGB, no row padding.
+// size must equal width * height * 3. Same outputs and ownership as the encoded interfaces.
+IV100_API int iv100_run_rgb(void* handle, const uint8_t* rgb, size_t size, int width, int height, int max_resolution,
+                            float det_min_score, float rec_min_score, char** out_json, size_t* out_len);
 IV100_API void iv100_free(char* p);
 IV100_API void iv100_destroy(void* handle);
 // Which solver computes the crop perspective coefficients: the path of numpy's OpenBLAS (bit-exact with Immich)
@@ -27,11 +31,14 @@ IV100_API const char* iv100_solver(void);
 
 // ---- CLIP visual encoder (models/clipv.*, tools/export_clip.py) ----
 IV100_API void* iv100_clip_create(const char* models_dir, char* err, int err_len);
+// Same ABI for run/destroy; parallel selects the plan for concurrent GPU streams.
+IV100_API void* iv100_clip_create_ex(const char* models_dir, int parallel, char* err, int err_len);
 // Encoded image bytes -> out[1152] (L2-normalised, as Immich's clip visual embedding) and the image size.
 // Returns 0 on success, 1 if the input is not handled here (neither a YCbCr / grayscale / RGB JPEG nor a PNG
 // pil::decode_png takes: let Immich ML do it), 2 on error (message in err). One call at a time per handle.
 IV100_API int iv100_clip_run(void* handle, const uint8_t* data, size_t size, float* out, int* width, int* height, char* err,
                              int err_len);
+IV100_API int iv100_clip_run_rgb(void* handle, const uint8_t* rgb, size_t size, int width, int height, float* out, char* err, int err_len);
 IV100_API void iv100_clip_destroy(void* handle);
 
 // ---- facial recognition (antelopev2: models/facedet.*, models/facerec.*, tools/export_face.py) ----
@@ -43,6 +50,8 @@ IV100_API void* iv100_face_create(const char* models_dir, char* err, int err_len
 // pil::decode_png takes: let Immich ML do it), 2 on error (message in err). One call at a time per handle.
 IV100_API int iv100_face_run(void* handle, const uint8_t* data, size_t size, float min_score, int recognize, float** out, int* n, int* width,
                              int* height, char* err, int err_len);
+IV100_API int iv100_face_run_rgb(void* handle, const uint8_t* rgb, size_t size, int width, int height, float min_score, int recognize,
+                                 float** out, int* n, char* err, int err_len);
 IV100_API void iv100_face_destroy(void* handle);
 // Immich's face alignment alone, for checks: packed RGB [h][w][3] and 5 landmarks -> crop [112][112][3] and the
 // 2 x 3 similarity M (float32)

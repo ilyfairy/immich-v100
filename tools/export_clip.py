@@ -23,6 +23,11 @@ import numpy as np
 import onnx
 from onnx import numpy_helper, shape_inference
 
+if __package__:
+    from . import model_v2
+else:
+    import model_v2
+
 
 def fold_eval(op, ins, attrs, n):
     if op == "Cast":
@@ -82,7 +87,11 @@ def fold_eval(op, ins, attrs, n):
 
 def export(src: Path, name: str, outdir: Path) -> None:
     m = onnx.load(str(src))
-    m = shape_inference.infer_shapes(m)
+    extra = {}
+    if model_v2.is_v2(m.graph):
+        extra = model_v2.lower(m.graph, name)
+    else:
+        m = shape_inference.infer_shapes(m)
     g = m.graph
     shapes = {}
     for vi in list(g.value_info) + list(g.input) + list(g.output):
@@ -226,10 +235,11 @@ def export(src: Path, name: str, outdir: Path) -> None:
             blob.append(0)
         tensors[k] = {"offset": len(blob), "dtype": str(arr.dtype), "shape": list(arr.shape)}
         blob += arr.tobytes()
-    graph = {"name": name, "source": str(src), "inputs": [g.input[0].name], "outputs": ["pooled"], "nodes": out_nodes,
+    graph = {"name": name, "source": src.relative_to(src.parent.parent).as_posix(), "inputs": [g.input[0].name], "outputs": ["pooled"], "nodes": out_nodes,
              "tensors": tensors}
+    graph.update(extra)
     outdir.mkdir(parents=True, exist_ok=True)
-    (outdir / f"{name}.bin").write_bytes(bytes(blob))
+    (outdir / f"{name}.bin").write_bytes(blob)
     (outdir / f"{name}.json").write_text(json.dumps(graph, indent=1), encoding="utf-8")
     ops = {}
     for n in out_nodes:

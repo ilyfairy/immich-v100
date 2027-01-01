@@ -1,218 +1,281 @@
 # immich-v100
 
-为 [Immich](https://immich.app) 的机器学习服务（Immich ML）在 NVIDIA Tesla V100 上手写的推理加速前端。
+**支持 Windows 和 Linux（x86-64）**，面向 NVIDIA Volta（`sm_70`）。本项目为 [Immich](https://immich.app) 提供兼容 Immich ML HTTP 接口的推理服务，在 Tesla V100 上使用自研 C++ 和 CUDA 引擎处理图片。
 
-它提供和 Immich ML 一样的 HTTP 接口，自己处理下表中的任务，其余请求（其他模型、文本查询等）原样转发给原来的 Immich ML（比如 Immich 服务器自带的）。Immich 这边只要把机器学习地址指向它。
-
-| 任务 | 模型 | 输入 |
+| 任务 | 官方模型 | 本地处理范围 |
 |---|---|---|
-| OCR（文字检测 + 识别） | PP-OCRv6_medium | 任意图片格式 |
-| 智能搜索图片向量（CLIP 视觉） | nllb-clip-large-siglip__v1 | JPEG、PNG（其他格式转发给 Immich ML） |
-| 人脸检测 + 人脸特征 | antelopev2 | JPEG、PNG（其他格式转发给 Immich ML） |
+| OCR | `PP-OCRv6_medium` | 文字检测和识别，支持 JPEG、PNG 及 OpenCV 可解码的其他格式 |
+| 智能搜索 | `nllb-clip-large-siglip__v1` | JPEG、PNG、JPEG XL 图片编码，输出 1152 维向量 |
+| 人脸识别 | `antelopev2` | JPEG、PNG、JPEG XL 人脸检测、对齐和 512 维特征提取 |
 
-三项任务都不处理 CMYK、损坏或截断的 JPEG，以及 16 位灰度和动画 PNG：这类图片 Pillow 的解码结果与本项目的解码器不同，或者直接报错（16 位灰度 PNG 在 Pillow 里几乎变成全白），所以交给 Immich ML。一个请求里只有处理不了的那项转发，其余照常在本服务完成。
+在 Immich 的机器学习设置中把本服务放在首位。文本查询、其他模型和本地解码器无法处理的图片由 `IV100_UPSTREAM` 指向的上游 Immich ML 处理。对于包含多种任务的请求，服务会拆分任务并合并结果。上游应使用独立的地址，避免循环转发。
 
-## 性能
+### 推理前的色彩管理
 
-测试环境：Tesla V100 32 GB，Windows 10，对比对象是 Immich ML（onnxruntime 1.27 CUDA，FP32），两边都通过 HTTP 请求。
+HTTP 服务按 [Immich ML v4.0.1 的解码流程](https://github.com/immich-app/immich/blob/v4.0.1/machine-learning/immich_ml/models/transforms.py) 处理嵌入式 ICC 配置。带配置的图片先由 Pillow 和 Little CMS 转为 8 位 sRGB，再交给 V100 缩放和推理。CLIP、OCR 和人脸识别在一次请求中共用同一份 RGB 数据。未携带 ICC 的普通 JPEG 和 PNG 仍使用原生解码路径。
 
-- 每项都用新启动的服务实例：先预热一遍，再测单路请求，然后逐级增加并发。
-- "多路"取吞吐不再明显增加（再加一路涨幅不到 10%）的最低并发数，两边用同一个并发数。
-- 显存是进程的独占显存，内存是进程的私有内存（含 CUDA 运行时和库）。
-- immich-v100 用默认配置：OCR 2 个句柄，CLIP 1 个，人脸 2 个。
+服务通过 `pillow-jxl-plugin` 解码 JPEG XL，能处理解码器提供 ICC 配置的 Display P3、Rec.2100 PQ 和 HLG 图片。这里的目标是与官方模型输入一致。服务不生成 HDR 预览、不合并 Ultra HDR 增益图，也不修改原文件。遇到无法转换的配置，服务将原始请求交给上游。
 
-测试图：
-- OCR 和 CLIP：140 张（40 张真实照片 + 100 张合成图）。
-- 人脸（有人脸）：70 张，由 7 张有人脸的照片缩放、翻转、裁剪、旋转、转灰度得到，平均每张 1.4 张脸。
-- 人脸（无人脸）：40 张没有人脸的真实照片。
-- 全部任务：同样 40 张真实照片，每张各发 OCR、CLIP、人脸三种请求。
+独立的 C++ 命令行工具和接收编码文件的旧版 C 接口不解析 ICC。直接集成时，应先完成色彩转换，再使用 `src/capi.h` 中的 `*_rgb` 接口。下方性能数据来自无 ICC 的普通 JPEG，带配置的图片还需计入解码和色彩转换时间。
 
-**单请求延迟（中位数，越低越好）**
+## 快速导航
 
-| 任务 | Immich ML | immich-v100 | 快 |
-|---|---|---|---|
-| OCR | 170 ms | 43 ms | 4.0 倍 |
-| CLIP 图片向量 | 86 ms | 33 ms | 2.6 倍 |
-| 人脸（有人脸） | 29 ms | 12 ms | 2.4 倍 |
-| 人脸（无人脸） | 23 ms | 8 ms | 2.8 倍 |
-| 全部任务（三种请求混在一起） | 87 ms | 33 ms | 2.6 倍 |
+- [Linux 编译和部署](#linux-编译和部署) · [Windows 编译和部署](#windows-编译和部署)
+- [加载官方模型](#加载官方模型) · [手动导出与命令行测试](#手动导出与命令行测试) · [配置](#配置)
+- [Linux 实测](#linux-实测) · [复测 CLIP](#复测-clip) · [如何验证](#如何验证)
 
-**吞吐（每秒处理的请求数，越高越好）**
+## Linux 实测
 
-| 任务 | 并发 | Immich ML | immich-v100 | 提升 |
-|---|---|---|---|---|
-| OCR | 1 路 | 5.4 次/秒 | 21.1 次/秒 | 3.9 倍 |
-| OCR | 2 路 | 7.1 次/秒 | 22.8 次/秒 | 3.2 倍 |
-| CLIP 图片向量 | 1 路 | 11.3 次/秒 | 29.7 次/秒 | 2.6 倍 |
-| CLIP 图片向量 | 2 路 | 14.3 次/秒 | 30.8 次/秒 | 2.2 倍 |
-| 人脸（有人脸） | 1 路 | 31.3 次/秒 | 77.4 次/秒 | 2.5 倍 |
-| 人脸（有人脸） | 3 路 | 60.6 次/秒 | 123.9 次/秒 | 2.0 倍 |
-| 人脸（无人脸） | 1 路 | 45.8 次/秒 | 115.6 次/秒 | 2.5 倍 |
-| 人脸（无人脸） | 3 路 | 101.3 次/秒 | 187.9 次/秒 | 1.9 倍 |
-| 全部任务 | 1 路 | 8.2 次/秒 | 28.3 次/秒 | 3.5 倍 |
-| 全部任务 | 2 路 | 10.8 次/秒 | 31.4 次/秒 | 2.9 倍 |
+在同一张 Tesla V100 上，CLIP 图片编码的单请求中位耗时为 **18.89 ms**，比 Immich ML 低 **39.8%**。四并发吞吐量为 **78.57 张/秒**，比 Immich ML 高 **30.1%**。
 
-**显存（越低越好）**
+| 任务 | immich-v100 P50 / P95（ms） | Immich ML P50 / P95（ms） | immich-v100 四并发（张/s） | Immich ML 四并发（张/s） |
+|---|---:|---:|---:|---:|
+| OCR 检测和识别 | **24.64 / 29.60** | 69.45 / 82.30 | **49.33** | 29.79 |
+| CLIP 图片编码 | **18.89 / 27.27** | 31.38 / 54.44 | **78.57** | 60.38 |
+| 人脸检测和识别 | **12.58 / 21.69** | 24.42 / 44.48 | **134.02** | 79.20 |
+| 人脸检测（无人脸） | **5.74 / 7.24** | 10.76 / 13.94 | **309.03** | 187.00 |
 
-| 任务 | 并发 | Immich ML | immich-v100 | 变化 |
-|---|---|---|---|---|
-| OCR | 1 路 | 2.90 GB | 1.71 GB | −41% |
-| OCR | 2 路 | 3.88 GB | 1.71 GB | −56% |
-| CLIP 图片向量 | 1 路 | 2.22 GB | 1.35 GB | −39% |
-| CLIP 图片向量 | 2 路 | 2.25 GB | 1.35 GB | −40% |
-| 人脸（有人脸） | 1 路 | 1.18 GB | 1.05 GB | −11% |
-| 人脸（有人脸） | 3 路 | 1.40 GB | 1.05 GB | −25% |
-| 人脸（无人脸）\* | 1 路 | 0.41 GB | 1.03 GB | +152% |
-| 人脸（无人脸）\* | 3 路 | 0.59 GB | 1.03 GB | +73% |
-| 全部任务 | 1 路 | 4.70 GB | 3.36 GB | −28% |
-| 全部任务 | 2 路 | 5.41 GB | 3.36 GB | −38% |
+P50 和 P95 分别是串行请求耗时的中位数和第 95 百分位，包含 HTTP 往返、图片解码、预处理、推理和后处理。吞吐量按四个并发请求的总完成数除以总耗时计算。
 
-**内存（越低越好）**
+单独做 CLIP 持续压测时，使用同一批 24 张图，四并发交替测试两轮，每轮每端计时 480 次。immich-v100 两轮分别为 **80.24、81.66 张/秒**，Immich ML 分别为 **61.38、61.39 张/秒**。每次请求都执行推理，未缓存图片向量。
 
-| 任务 | 并发 | Immich ML | immich-v100 | 变化 |
-|---|---|---|---|---|
-| OCR | 1 路 | 7.3 GB | 4.2 GB | −42% |
-| OCR | 2 路 | 8.4 GB | 4.2 GB | −50% |
-| CLIP 图片向量 | 1 路 | 4.2 GB | 3.3 GB | −21% |
-| CLIP 图片向量 | 2 路 | 4.2 GB | 3.3 GB | −21% |
-| 人脸（有人脸） | 1 路 | 3.4 GB | 3.1 GB | −10% |
-| 人脸（有人脸） | 3 路 | 3.7 GB | 3.1 GB | −15% |
-| 人脸（无人脸）\* | 1 路 | 2.2 GB | 3.0 GB | +37% |
-| 人脸（无人脸）\* | 3 路 | 2.4 GB | 3.0 GB | +25% |
-| 全部任务 | 1 路 | 9.1 GB | 5.9 GB | −35% |
-| 全部任务 | 2 路 | 9.9 GB | 6.0 GB | −40% |
+### 测试环境与方法
 
-\* 没有人脸的图里，Immich ML 只加载了人脸检测模型；遇到第一张人脸才加载人脸特征模型，显存和内存随之升到"人脸（有人脸）"那一行的水平（显存 1.2~1.4 GB），都比 immich-v100 高。immich-v100 启动时两个模型都已加载，没有首次加载的等待。
+- Ubuntu 26.04.1 LTS，Linux 7.0.0-56-generic，Tesla V100 PCIe 32 GB，NVIDIA 驱动 580.196.11。
+- immich-v100 使用 CUDA Toolkit 12.9.86、cuDNN 9.10.2、GCC 14.3、Python 3.12.16、uvloop 0.24.0 和 httptools 0.9.0。OCR 精度档为 `0`，CLIP 精度档为 `4`，OCR 和人脸各有 2 个并发槽位，CLIP 有 4 个并发槽位。
+- 对照服务使用 Immich ML v4.0.1 CUDA 镜像、ONNX Runtime 1.27.1 和一个工作进程。两端加载相同的官方 `v2` 权重。在这张 V100 上，默认的 FP16 文字检测图输出 NaN。对照服务仅将 OCR 检测切换为 CUDA FP32，其余模型保留默认精度。
+- 通过本机 HTTP `/predict` 交替测试两轮。每轮每项预热一遍，串行计时 48 次，四并发预热 8 次后计时 96 次。每项每端共计 96 次串行和 192 次并发计时请求。计时从预热完成后开始。
+- 24 张 JPEG 包含 8 张合成文字图（每张 2–9 行）、8 张人像变体（每张 1–2 张脸）和 8 张无人脸样例变体。文字图分辨率为 1100 × 720，人像和无人脸样例通过缩放、翻转或拼接生成。OCR 使用文字组，CLIP 使用全部图片，两类人脸任务分别使用对应组。重复请求用于测量性能，独立样本量为 24 张。
+- OCR 的 `maxResolution` 为 736，检测和识别阈值分别为 0.5、0.9，人脸检测阈值为 0.7。
 
-immich-v100 的显存不随并发增加，因为所有请求共用同一组引擎和显存池；Immich ML 每多一路并发都要多占显存。显存本身更低，是因为 Tensor Core 读取的权重只在显存里保留一份 fp16 拆分，不再另存 FP32 原件，激活值的显存按计划复用。
+### CLIP 图片尺寸对比
 
-## 准确性
+在同一张 V100 上，将上一个版本和当前版本按相反顺序交替测试两轮。每组每端共计 96 次串行请求和 192 次四并发请求。旧版使用 CPU 做 JPEG 色彩转换以及默认的 asyncio 和 h11，当前版本启用分负载解码、更新后的矩阵分块和 Linux HTTP 组件。本表是独立测试，比较对象为两个自研版本。
 
-- **OCR 文字和框：** 在 440 张测试图（真实照片和合成图）上，识别出的文字和框与 Immich 逐位一致。唯一例外：Immich 用的 numpy `argsort` 不稳定，宽高比相同的文本框可能被分到不同批次，440 张里有 1 行文字因此不同，人工核对是 Immich 那边错了。
-- **OCR 分数：** 检测分数、识别分数与 Immich 的差在 1e-5 量级。两边都在 GPU 上算，求和顺序不同；onnxruntime 自己的 CPU 和 GPU 结果之间也有这个量级的差。
-- **CLIP 向量：** 前处理（解码、BICUBIC 缩放、归一化）与 Immich 逐位一致。线性层默认用降一档的精度（权重只取 fp16、Tensor Core 直接累加，见下文），300 张测试图上向量与 Immich 的余弦差（1 - cos）最大 3.7e-7，对相似度搜索没有影响；`IV100_GEMM_PREC=0` 回到 FP32 精度（1e-8 量级，模型慢约 10 ms）。
-- **人脸：** 在测试图上（370 张图、114 张脸），检测到的人脸数和框（取整后）与 Immich 完全一致，分数差 < 1e-6。对齐（Umeyama + `warpAffine`）在关键点相同时与 Immich 逐位一致；关键点与 Immich 只差 float32 的最后一位，但会让对齐图上少数像素变化，所以特征向量的余弦差最大 3.5e-5（101 张脸）。这比 Immich 自己用 onnxruntime 在 CPU 和 GPU 上算出的差（5.6e-5）还小。
-- **输出确定：** 同一张图反复请求结果逐位相同，并发与串行结果也相同。Immich ML 在 GPU 上做不到这一点。
-- **调优缓存：** 每个卷积和矩阵乘用哪种内核，是首次运行时按实测耗时选出来的，结果记在 `models/cudnn_algos.txt`，之后固定不变。不同机器选出的组合可能不同，这只影响分数的末位：用全新的调优缓存复测 440 张图，输出的文字和框不变，OCR 分数的变化不超过 3e-5。
+| JPEG 样本 | 上一版 P50（ms） | 当前版 P50（ms） | 上一版四并发（张/s） | 当前版四并发（张/s） |
+|---|---:|---:|---:|---:|
+| 常规 24 张 | 19.34 | 18.73 | 76.79 | 79.81 |
+| 1920 × 1080 | 24.44 | 23.97 | 67.31 | 75.56 |
+| 3840 × 2160 | 45.22 | 41.44 | 47.98 | 58.27 |
 
-## 原理概要
+大图组各 8 张，从人像样例缩放后加入轻微亮度噪声，以 JPEG 质量 90 编码。40 张图片的 CLIP 向量在两版、两种并发设置下逐位一致。实际表现还受压缩率和图片内容影响。
 
-- **自写推理引擎：** 读入从 ONNX 导出的计算图，在主机端做算子融合、布局转换和显存规划，再用 CUDA Graph 一次性提交。卷积、矩阵乘和逐元素运算的内核都是运行时用 NVRTC 生成的。
-- **FP32 精度的 Tensor Core 计算（tc2）：** 用 `mma.sync.m8n8k4` 做 3xFP16：把每个数拆成高、低两半，算三项乘积再用 FP32 累加；权重按输出通道缩放到 2 的幂，避免低半部分掉进 fp16 的次正规数。误差与 cuDNN FP32 相当，速度约为它的 1.5~2 倍。
-  - CLIP 的线性层用降一档的精度：权重只保留 fp16（每步两项乘积，共享内存里的权重减半），Tensor Core 直接累加到 FP32 累加器，块更大，矩阵乘约快三分之一。
-  - 人脸模型的特征图小（7×7、14×14）、批次小，按 K 维切分到多个线程块再按固定顺序归约（split-K），才能占满 GPU；同一张图的几张脸一起算。
-- **识别跳过填充列：** 识别批次里补零的列离文字足够远（感受野之外）时，骨干网络只算文字附近的列，其余由常量列复制；SE 均值按全宽的求和顺序计算，结果逐位不变。
-- **与 Immich 位精确的前处理：** 在 GPU 上复现 Pillow 的 LANCZOS / BICUBIC 缩放、OpenCV 的 INTER_LINEAR / INTER_AREA 缩放，以及 numpy 的求和顺序。透视变换系数调用和 Immich 同一个 OpenBLAS 库求解。
-- **流水线：** libjpeg-turbo SIMD 解码时分段上传（每段立即提交，Windows 的 WDDM 驱动否则会把拷贝攒到解码结束）；OCR 检测结果先只下载掩码，人脸检测只下载候选框；同宽度的识别批次合并；多个请求共用同一组引擎和显存池。
+### 复测 CLIP
 
-## 环境要求
+准备一组 JPEG 或 PNG，确认两个服务都使用相同的模型和 GPU，并且图片请求由各自的服务在本机处理。以下命令只测图片编码。先把两个服务的根地址分别赋给环境变量 `FRONT_URL` 和 `IMMICH_ML_URL`。
 
-- Windows 10 x64。
-- NVIDIA Volta 架构 GPU（sm_70，例如 Tesla V100）。内核只为 sm_70 编译。
-- 编译工具链：
-  - Visual Studio 2022/2026，需要安装 MSVC v143 14.44 工具集（CUDA 12.9 不支持 v145）。
-  - CUDA 12.9。
-- 克隆时带上子模块：`git clone --recursive`（已经克隆的：`git submodule update --init`）。子模块在 `third_party/`：`libjpeg-turbo-src` 是 libjpeg-turbo 3.1.2 源码，`nlohmann-json` 是 nlohmann/json 3.11.3。
-- 需要另外下载的二进制（官方只提供二进制包，不能做成子模块），放到 `third_party/`：
-  - cuDNN 9.10 → `third_party/cudnn/{include,lib/x64,bin}`。
-  - OpenCV 4.14 Windows 预编译包 → `third_party/opencv/`。
-  - NASM 2.16.03 → `third_party/nasm-2.16.03/`，然后用 `tools/build_libjpeg_turbo.cmd` 编出静态库 `third_party/libjpeg-turbo/`。
-- Python 3.13（推荐用 [uv](https://docs.astral.sh/uv/) 管理），仓库根目录建 `.venv`，装 `cmake ninja numpy onnx onnxruntime pillow httpx`。
-- 本机一份 Immich ML 的安装（不需要运行它）：
-  - 模型从它的缓存目录导出。
-  - 生成参考答案时要调用它自己的代码。
-  - 部署时从它的 Python 环境复制 numpy 自带的 OpenBLAS。
-- 一个在运行的 Immich ML 接收转发，一般就是 Immich 服务器自带的那个。
+```sh
+python tools/clip_bench.py testdata/images --front "$FRONT_URL" --immich "$IMMICH_ML_URL"
+```
 
-## 编译和部署
+脚本按相反顺序交替测试两轮，汇总串行 P50、P95、四并发吞吐量和预热样本的最低余弦相似度。可用 `--workers` 调节并发数，`--serial` 和 `--concurrent` 分别控制每轮的串行和并发请求总数。
+
+### 推理进程资源占用
+
+两轮图片测试结束后，用 `nvidia-smi` 和 `ps` 对各自的 GPU 推理进程采样一次。下表记录当时的显存和常驻内存（RSS）。容器其他进程、首次编译及加载时的峰值未计入。
+
+| 推理进程 | 显存（MiB） | RSS（MiB） |
+|---|---:|---:|
+| immich-v100 | 3,232 | 835 |
+| Immich ML | 5,296 | 2,219 |
+
+### 输出对比
+
+| 检查项 | 同批 Linux 样本的结果 |
+|---|---|
+| OCR | 8 张图共 44 行，文本一致，归一化框坐标最大绝对差约为 2.95 × 10⁻⁸ |
+| CLIP | 24 个图片向量与对照服务的最低余弦相似度为 0.99998158 |
+| 人脸 | 16 张图的人脸数量全部一致，12 张脸的特征向量最低余弦相似度为 0.999951 |
+
+另用官方原始 ONNX 图在 CUDA FP32 下验证 CLIP，24 对向量的最低余弦相似度为 0.999999620。以上数据反映这批样例的输出一致性，实际吞吐量受图片尺寸、文字密度、人脸数量和并发设置影响。
+
+## 实现概览
+
+- 服务从官方 Immich ML 缓存读取 ONNX 图及外置权重，转换为本地计算图。CUDA 引擎进行算子融合、布局转换和显存规划，通过 NVRTC 生成内核，使用 CUDA Graph 提交推理。
+- Tensor Core 路径使用 `mma.sync.m8n8k4`。高精度路径将输入拆分为高、低两部分，计算三项 FP16 乘积并用 FP32 累加。CLIP 默认把权重按每组 32 个输入通道重排，在线性层之间传递连续的 FP16 激活值，以 FP32 累加。权重重排在加载时完成，无需修改官方模型文件。
+- 在默认精度档下，CLIP 根据请求负载选择矩阵分块。空闲时优先使用低延迟方案，多个请求重叠时使用适合并行流的方案。请求无需等待凑批。并发数大于 1 时，第一个槽位另有一个低延迟推理句柄，所有句柄共享权重。
+- SigLIP 的归一化层用一个 warp 将每个图像块的 1152 个值保存在寄存器中，重复使用它们计算均值、方差和输出。
+- CLIP 的注意力内核直接读取 Q、K、V，在片上完成分块 softmax。利用 Volta 的 `row.row` 指令直接计算概率矩阵与 V 的乘积，省去单独转置 V 的步骤。检测到 FP16 超出范围时，这张图片会自动改用 FP32 重算。
+- OCR 识别跳过远离文字的重复填充列，在计算全局均值和进入识别头时恢复相应列的贡献。人脸模型按批处理对齐后的裁剪图。
+- CLIP 单张推理时，对常见的 8 位 4:2:0 JPEG，libjpeg-turbo 输出分块的 Y、Cb、Cr 数据，GPU 完成色度上采样和 RGB 转换。并发推理时由 CPU 完成 RGB 转换，与其他图片的 GPU 推理重叠。GPU 复现 Pillow 的 LANCZOS、BICUBIC 缩放和 OpenCV 的线性缩放。服务在本地缓存内核和调优结果，多个请求共享权重和显存池。
+
+## Linux 编译和部署
+
+在仓库根目录执行以下命令。需要 CMake 3.28 以上、Ninja、CUDA 12.9（含 nvcc、cuBLAS、NVRTC 和开发头文件）、cuDNN 9、支持 CUDA 12.9 的驱动、Python 和 [uv](https://docs.astral.sh/uv/)。
+
+`build.sh` 默认使用 `g++-14`，可以通过 `CXX` 指定编译器。脚本从环境变量、`PATH` 或系统的 CUDA 12 alternatives 定位工具链。安装了多个版本时，用 `IV100_CUDA_PATH` 指定 CUDA 12.9 根目录。对于 glibc 2.41 及以上，脚本在构建目录内处理 CUDA 头文件中的 C23 数学函数声明。
+
+### 编译
+
+```bash
+sudo apt install build-essential g++-14 cmake ninja-build libjpeg-dev libpng-dev \
+  libopencv-core-dev libopencv-imgproc-dev libopencv-imgcodecs-dev libopencv-dnn-dev
+git submodule update --init third_party/nlohmann-json
+bash build.sh
+build/toolcheck
+```
+
+如需与测试环境保持一致，可使用 OpenCV 4.14.0。以下命令构建静态库并安装到仓库的 `third_party/opencv`。如果已用系统版 OpenCV 配置过项目，请在新的构建目录中重新配置，或先清除旧的 CMake 缓存。
+
+```bash
+git clone --branch 4.14.0 --depth 1 https://github.com/opencv/opencv.git build/opencv-src
+cmake -S build/opencv-src -B build/opencv-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_LIST=core,imgproc,imgcodecs,dnn -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DWITH_PROTOBUF=OFF -DWITH_IPP=OFF -DWITH_OPENCL=OFF -DWITH_LAPACK=OFF -DWITH_EIGEN=OFF \
+  -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_opencv_apps=OFF \
+  -DCMAKE_INSTALL_PREFIX="$PWD/third_party/opencv"
+cmake --build build/opencv-build --parallel 6
+cmake --install build/opencv-build
+bash build.sh
+```
+
+### 加载官方模型
+
+先用官方 Immich ML 准备好模型缓存。将 `IV100_MODEL_CACHE` 指向包含以下目录的缓存根目录，保留 ONNX 文件旁的权重和字符表。
+
+```text
+ocr/PP-OCRv6_medium/v2/
+clip/nllb-clip-large-siglip__v1/v2/
+facial-recognition/antelopev2/v2/
+```
+
+Linux 服务启动时检查模型和转换工具的 SHA-256，按任务生成本地缓存 `models/compiled/`。更新官方缓存后，重启服务即可重建有变化的任务。若使用旧版的目录布局，设置 `MACHINE_LEARNING_MODEL_REVISION=main`。手动导出方式见下文。
+
+### 部署为 systemd 用户服务
+
+以下 Bash 示例会询问部署目录、缓存根目录和上游地址。请使用绝对路径。运行服务的用户需要能读取模型缓存，并能写入部署目录。
+
+```bash
+read -r -p '部署目录: ' dest
+read -r -p 'Immich ML 模型缓存根目录: ' cache
+read -r -p '上游 Immich ML URL: ' upstream
+
+mkdir -p "$dest/bin" "$dest/models" "$dest/tools"
+cp service/{app.py,iv100_color.py,requirements.txt} "$dest/"
+cp build/libimmich_v100.so "$dest/bin/"
+cp tools/{prepare_models,model_v2,export,export_clip,export_face}.py "$dest/tools/"
+printf 'IV100_MODEL_CACHE=%s\nMACHINE_LEARNING_MODEL_REVISION=v2\n' "$cache" > "$dest/models.env"
+
+uv venv --python 3.12 "$dest/.venv"
+uv pip install --python "$dest/.venv" -r "$dest/requirements.txt"
+python3 - "$dest" "$upstream" <<'PY'
+from pathlib import Path
+import sys
+
+dest = Path(sys.argv[1]).resolve()
+template = Path("service/immich-v100.service.in").read_text()
+unit = template.replace("@SERVICE_DIR@", str(dest)).replace("@UPSTREAM@", sys.argv[2])
+(dest / "immich-v100.service").write_text(unit)
+PY
+
+sudo loginctl enable-linger "$USER"
+systemctl --user enable --now "$dest/immich-v100.service"
+journalctl --user -u immich-v100 -f
+```
+
+首次启动需要编译模型和 CUDA 内核。运行 `curl http://127.0.0.1:3003/ping`，返回 `pong` 即可接入 Immich。修改服务文件后执行 `systemctl --user daemon-reload`，再执行 `systemctl --user restart immich-v100`。更新程序时可保留 `models/jit_cache/` 和 `models/cudnn_algos.txt`。
+
+## Windows 编译和部署
+
+### 环境要求
+
+- Windows x64 和支持 Volta 的 NVIDIA 驱动。
+- Visual Studio 2022 或 2026，安装 MSVC v143 14.44 工具集。CUDA 12.9 可搭配该版本构建。可用 `IV100_VCVARS` 指定 `vcvars64.bat`。
+- CUDA Toolkit 12.9、Python 3.13 和 uv。
+- 执行 `git submodule update --init --recursive` 获取 libjpeg-turbo 3.1.2 和 nlohmann/json 3.11.3。
+- 将 cuDNN 9.10 放在 `third_party/cudnn/`，包含 `include`、`lib/x64`、`bin`。将 OpenCV 4.14 Windows 预编译包放在 `third_party/opencv/`，将 NASM 2.16.03 解压到 `third_party/nasm-2.16.03/`。
+- 部署脚本需要一份 Immich ML 安装，包含 `cache` 和 `machine-learning\.venv`，用于读取模型和复制 NumPy 的 OpenBLAS DLL。
+
+### 构建和启动
+
+在仓库根目录打开管理员命令提示符（cmd.exe），依次执行以下命令。Windows 计划任务部署脚本使用预先导出的模型。示例使用 `v2`，旧版 `main` 将三个模型目录末尾的 `\v2` 去掉即可。
 
 ```bat
-rem 1. 告诉工具 Immich ML 装在哪（模型缓存、参考答案、OpenBLAS 都从这里取）、服务装到哪、其余请求转发给谁
-setx IV100_IMMICH_ML D:\path\to\immich-ml
-setx IV100_DEST D:\path\to\immich-v100-service
-setx IV100_UPSTREAM http://<Immich 服务器>:3003
+set /p "IV100_IMMICH_ML=Immich ML installation directory: "
+set /p "IV100_DEST=Service directory: "
+set /p "IV100_UPSTREAM=Upstream Immich ML URL: "
 
-rem 2. 导出模型：models\{det,rec}.{json,bin} + rec_charset.json（OCR）、clipv.*（CLIP）、facedet.* / facerec.*（人脸）
-.venv\Scripts\python.exe tools\export.py
-.venv\Scripts\python.exe tools\export_clip.py
-.venv\Scripts\python.exe tools\export_face.py
+uv venv --python 3.13 .venv
+uv pip install --python .venv cmake ninja numpy onnx onnxruntime pillow httpx
+call tools\build_libjpeg_turbo.cmd
+call build.cmd
 
-rem 3. 编译（Release，Ninja）
-build.cmd
-
-rem 4. 部署为服务（管理员）：本服务占用 :3003，计划任务 "Immich V100" 开机启动
+set "CACHE=%IV100_IMMICH_ML%\cache"
+.venv\Scripts\python.exe tools\export.py "%CACHE%\ocr\PP-OCRv6_medium\v2"
+.venv\Scripts\python.exe tools\export_clip.py "%CACHE%\clip\nllb-clip-large-siglip__v1\v2"
+.venv\Scripts\python.exe tools\export_face.py "%CACHE%\facial-recognition\antelopev2\v2"
 powershell -ExecutionPolicy Bypass -File tools\deploy.ps1
 ```
 
-最后在 Immich 的管理设置里，把机器学习地址改成本服务（`http://<本机>:3003`）。
+`tools/deploy.ps1` 创建开机启动的计划任务 `Immich V100`。手动部署时，把仓库的 `service/app.py` 和 `service/iv100_color.py` 复制到部署目录根部，并安装 `service/requirements.txt` 中的依赖。将 Python 环境放在 `.venv/`，导出文件放在 `models/`，并在 `bin/` 中放入 `immich_v100.dll`、OpenCV、cuDNN 和 NumPy OpenBLAS DLL。建议与参考环境使用相同的 NumPy 版本，以减少裁剪和对齐时的舍入差异。
 
-不用部署脚本的话，手动摆出服务目录：
+## 手动导出与命令行测试
 
+两个平台共用同一组导出脚本。脱离服务单独使用 CLI 时，先准备 `models/` 中的图、权重和 OCR 字符表。以下是 Linux 的 v2 示例。
+
+```bash
+read -r -p 'Immich ML 模型缓存根目录: ' cache
+uv venv --python 3.12 .venv
+uv pip install --python .venv numpy onnx onnxruntime pillow httpx
+.venv/bin/python tools/export.py "$cache/ocr/PP-OCRv6_medium/v2"
+.venv/bin/python tools/export_clip.py "$cache/clip/nllb-clip-large-siglip__v1/v2"
+.venv/bin/python tools/export_face.py "$cache/facial-recognition/antelopev2/v2"
 ```
-<服务目录>\app.py     service\app.py
-<服务目录>\bin\      build\immich_v100.dll、OpenCV 的 opencv_world4140.dll、cuDNN 的全部 DLL、numpy 自带的 libscipy_openblas64_*.dll
-<服务目录>\models\   models\ 下导出的模型，以及 cudnn_algos.txt 和 jit_cache\（调优和内核缓存，没有也能运行，首次启动会重新生成）
-```
 
-1. 给服务建一个 Python 环境，装 `fastapi uvicorn httpx python-multipart numpy orjson`。
-2. 设置 `IV100_UPSTREAM` 指向原来的 Immich ML，运行 `python app.py`。
-3. 在 Immich 的管理设置里把机器学习地址改成本服务。
-
-numpy 的 OpenBLAS 要取自和 Immich ML 相同版本的 numpy，否则 OCR 裁剪和人脸对齐不保证与 Immich 逐位一致。导出模型和生成参考答案仍然需要能访问 Immich ML 的模型缓存和 Python 环境。
+v2 导出会在 JSON 中记录 `model_revision`。部署时一起更新动态库、计算图和权重，确保 OCR 填充值和人脸向量归一化逻辑与模型匹配。
 
 ## 配置
 
-都是环境变量，前缀 `IV100_`。
-
-| 变量 | 作用 | 默认 |
+| 环境变量 | 用途 | 默认值 |
 |---|---|---|
-| `IV100_HOST` / `IV100_PORT` | 服务监听地址 | `0.0.0.0` / `3003` |
-| `IV100_UPSTREAM` | 转发目标：原来的 Immich ML（比如 Immich 服务器自带的），必填 | — |
-| `IV100_WORKERS` | 服务的 OCR 句柄数（并发请求数），0 = 转发给 Immich ML。共用一组引擎，2 个基本跑满 GPU | 2 |
-| `IV100_PRECISION` | OCR：0 = 精确（默认，FP32 精度）；1 = 识别用 FP16；2 = 全 FP16 | 0 |
-| `IV100_CLIP_WORKERS` | CLIP 句柄数，0 = 转发给 Immich ML。瓶颈在 GPU，第二个句柄只多 6% 吞吐 | 导出了模型就是 1 |
-| `IV100_FACE_WORKERS` | 人脸句柄数，0 = 转发给 Immich ML。一个请求在 CPU 上解码时另一个在用 GPU，2 个比 1 个多约 40% 吞吐（权重共享） | 导出了模型就是 2 |
-| `IV100_GEMM_PREC` | CLIP 线性层的精度档：3 = 权重 fp16 + 直接累加（默认）；0 = FP32 精度 | 3 |
-| `IV100_IMMICH_ML` | Immich ML 安装目录（工具和部署用） | — |
-| `IV100_DEST` | 部署目录 | — |
-| `IV100_CUDA_PATH` | CUDA 12.9 的安装目录（编译时用；服务也从它的 `bin` 加载 CUDA 的 DLL） | `CUDA_PATH_V12_9`，其次 `CUDA_PATH` |
-| `IV100_VCVARS` | `vcvars64.bat` 的路径（编译时用） | 自动查找 |
-| `IV100_LAPACK_DLL` | numpy 自带的 OpenBLAS：OCR 透视系数和人脸对齐与 Immich 位精确要靠它 | 部署时从 Immich ML 复制 |
+| `IV100_HOST` / `IV100_PORT` | 监听地址和端口 | `0.0.0.0` / `3003` |
+| `IV100_UPSTREAM` | 接收转发请求的 Immich ML 地址 | 必填 |
+| `IV100_MODEL_CACHE` | 官方模型缓存根目录。自动加载需要部署 `tools/` 中的准备脚本并安装 `service/requirements.txt` | 也可使用 `MACHINE_LEARNING_CACHE_FOLDER`，都未设置时读取手动导出的模型 |
+| `MACHINE_LEARNING_MODEL_REVISION` | 自动加载的模型修订版 | `v2` |
+| `IV100_WORKERS` | OCR 推理句柄数 | 2 |
+| `IV100_CLIP_WORKERS` | CLIP 图片编码最大并发数。设为 1 时只加载低延迟方案 | 4 |
+| `IV100_FACE_WORKERS` | 人脸推理句柄数 | 2 |
+| `IV100_PRECISION` | OCR 精度。0 为高精度，1 为识别 FP16，2 为检测和识别 FP16 | 0 |
+| `IV100_GEMM_PREC` | CLIP 精度。4 使用紧凑 FP16 线性层和注意力，3 保留原先的高低位拆分激活值，0 为高精度 | 4 |
+| `IV100_IMMICH_ML` / `IV100_DEST` | Windows 工具使用的 Immich ML 安装目录和服务部署目录 | 由用户指定 |
+| `IV100_CUDA_PATH` | CUDA Toolkit 根目录 | Linux 自动查找，Windows 依次使用 `CUDA_PATH_V12_9` 和 `CUDA_PATH` |
+| `IV100_VCVARS` | Windows 编译环境脚本 `vcvars64.bat` | 自动查找 |
+| `IV100_LAPACK_DLL` | NumPy 自带的 ILP64 OpenBLAS 库 | Linux 从服务环境的 `numpy.libs` 中查找，Windows 从 Immich ML 复制 |
 
-调试和对比用的开关（`IV100_NO_*`、`IV100_TRACE*` 等）见源码注释。
+升级时请一起更新 `app.py`、`iv100_color.py`、原生库和模型转换脚本，并按 `service/requirements.txt` 更新服务依赖。要恢复早期的 CLIP 精度和并发设置，将 `IV100_GEMM_PREC` 设为 `3`、`IV100_CLIP_WORKERS` 设为 `1`，然后重启推理服务。切换精度档会影响向量末位，首次使用新档位时会编译并测量内核。
+
+某项任务的句柄数设为 0 时，该任务转发给上游。手动导出模式下，缺少 CLIP 或人脸模型时，对应任务默认关闭。调试开关见源码中的 `IV100_TRACE` 和 `IV100_NO_` 系列变量。
+
+Linux CPython 环境下，服务的依赖清单包含 `uvloop` 和 `httptools`。对于已读入内存且总大小超过 1 MiB、不超过 8 MiB 的 multipart 请求，服务直接在内存中解析图片，避免临时文件读写。更大的请求沿用框架的默认处理方式。
 
 ## 目录
 
+```text
+src/          CUDA 引擎、图片预处理、OCR、CLIP、人脸识别和 C 接口
+service/      FastAPI 服务、依赖清单和 systemd 模板
+tools/        模型准备、导出、参考结果、测试和部署脚本
+bench/        CUDA 内核基准、JPEG 解码和裁剪测试
+third_party/  子模块及外部依赖
+models/       本地模型和调优缓存，Git 忽略
+testdata/     本地测试图片和参考结果，Git 忽略
 ```
-src/          引擎（engine2.cu、cg.cpp：卷积 / tc2 内核生成）、OCR / CLIP / 人脸流程（ocr.cpp、clip.cpp、face.cpp）、前处理（prep.cu、pil.cpp）、C 接口（capi）
-service/      Immich 兼容的 HTTP 前端（FastAPI）
-tools/        模型导出、参考答案、端到端 / HTTP 对比、部署、工具链脚本
-bench/        内核基准（tc2bench、cgbench、croptest……）
-third_party/  子模块（libjpeg-turbo 源码、nlohmann/json）；cuDNN、OpenCV、NASM 需自行下载
-models/       导出的模型和调优缓存（不入库）
-testdata/     测试图片和参考答案（不入库）
-```
 
-## 测试
+## 如何验证
 
-测试图片不随仓库发布，请用自己的图库：
-1. 把图片放进 `testdata/<集合名>/`。
-2. 用 Immich ML 的 Python 环境运行 `tools/make_reference.py <集合名> 736`，生成 Immich 自己的输出作为标准答案。
-3. 运行 `tools/e2e.py <集合名>` 逐行对比。
+将自己的测试图片放在 `testdata/<集合名>/`。Linux 使用 `build/clip` 和 `build/face`，Windows 使用 `run.cmd clip` 和 `run.cmd face`。
 
-CLIP：用 Immich ML 的 Python 环境运行 `tools/clip_reference.py testdata\<集合名> testdata\ref\clip_<集合名>.npz` 生成参考向量，再运行 `run.cmd clip models testdata\<集合名> out\clip` 和 `tools/clip_compare.py out\clip testdata\ref\clip_<集合名>.npz` 对比。
+- **OCR**：在 Immich ML 的 Python 环境中运行 `tools/make_reference.py <集合名> 736` 生成参考输出，再用 `tools/e2e.py <集合名>` 比较文本和框。
+- **ICC 色彩管理**可在官方 Immich ML 的 Python 环境中运行 `python tools/color_check.py testdata/color --front "$FRONT_URL"`。请加入非 sRGB 图片，测试会比较原图和官方解码后生成的无配置 PNG 在本服务上的推理结果。
+- **JPEG 解码**可用 `build/jpegcheck testdata/images` 验证。测试目录至少应有一张宽高均不小于 16 像素的 8 位 4:2:0 JPEG。工具逐字节比较 GPU 和 libjpeg 的 RGB 输出，并统计回退和拒绝的文件数。
+- **CLIP**：在 Immich ML 的 Python 环境中运行 `tools/clip_reference.py <图片目录> <参考文件.npz> <CLIP 模型目录>`。用 `clip models <图片目录> <输出前缀>` 生成本地结果，再运行 `tools/clip_compare.py <输出前缀> <参考文件.npz>`。v2 的模型目录以 `v2` 结尾，下面包含 `visual/`。
+- **人脸**：使用 `tools/face_reference.py <图片目录> <参考文件.json> [上游地址]` 获取参考结果，用 `face models <图片目录> <输出文件.json>` 生成本地结果，最后用 `tools/face_compare.py <输出文件.json> <参考文件.json>` 对比。
+- **HTTP**：运行 `tools/http_check.py <图片目录> --front <本服务地址> --immich <对照服务地址>` 检查两端返回结果。脚本对数值差异的判定较严格，使用 FP16 对照服务时应结合余弦相似度、文本和检测框判断。
 
-人脸：`tools/face_reference.py testdata\<集合名> testdata\ref\faces_<集合名>.json [Immich ML 地址]` 记录正在运行的 Immich ML 返回的人脸结果（地址默认 `http://127.0.0.1:3004`），再运行 `run.cmd face models testdata\<集合名> out\faces.json` 和 `tools/face_compare.py out\faces.json testdata\ref\faces_<集合名>.json` 对比。
+## 适用范围
 
-服务部署后，用 `tools/http_check.py <图片目录> --immich <Immich ML 地址>` 通过 HTTP 对比两边（地址默认 `http://127.0.0.1:3004`）。
-
-这两项对比的是正在运行的 Immich ML：要逐位一致，它得和生成参考答案时一样在 GPU 上运行。跑在 CPU 上的 Immich ML 本身就和 GPU 版有细微差别（OCR 个别空格、字符或分行不同），不适合做逐位对比。
-
-## 局限
-
-- 只支持 Windows 和 sm_70。
-- 只接管这三个模型：OCR `PP-OCRv6_medium`、CLIP `nllb-clip-large-siglip__v1`（只有图片向量；搜索时的文本向量转发）、人脸 `antelopev2`。其他模型转发给 Immich ML。
-- 与 Immich 位精确依赖 Immich 的预处理实现和 numpy 版本。Immich 升级后需要重新生成参考答案并跑一遍对比。
+- CUDA 内核针对 Volta `sm_70`。本文性能数据来自上述 Linux 环境和模型版本。
+- 本地解码与 Pillow 的处理方式可能存在差异。原生解码器无法处理的 CMYK、损坏或截断的 JPEG，以及 16 位灰度和动画 PNG 等输入，若未由色彩管理路径接管，会转发给上游。
+- 更新 Immich、模型修订版、NumPy 或 OpenCV 后，建议用同一批输入重新对比结果。
 
 ## 许可
 

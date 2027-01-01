@@ -17,7 +17,11 @@ from immich_ml.schemas import TextDetectionOptions, TextRecognitionOptions
 
 root = Path(__file__).resolve().parent.parent
 name, res = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 736
-files = sorted((root / "testdata" / name).glob("*.jpg"), key=lambda p: (len(p.stem), p.stem))
+files = sorted((p for p in (root / "testdata" / name).iterdir()
+                if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}),
+               key=lambda p: (len(p.stem), p.stem))
+if not files:
+    sys.exit("No JPEG or PNG images found")
 det_opt, rec_opt = TextDetectionOptions(max_resolution=res), TextRecognitionOptions()
 det = TextDetector.create("PP-OCRv6_medium", det_opt)
 rec = TextRecognizer.create("PP-OCRv6_medium", rec_opt)

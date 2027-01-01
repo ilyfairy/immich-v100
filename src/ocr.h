@@ -87,6 +87,7 @@ class Ocr {
   std::unique_ptr<IEngine> make(const std::string& name);
   std::string models_;
   OcrOptions opt_;
+  float rec_pad_ = 0.f;  // normalized RGB padding for the recognition canvas
   std::vector<std::string> charset_;  // index 0 = blank, last = space
   // engine 2: the per-shape engines (one per canvas / batch shape) run on one stream and keep their plans in one
   // arena, so memory is the largest plan rather than the sum of ~50 (IV100_NO_ARENA=1 turns this off). Engines,

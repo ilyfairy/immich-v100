@@ -7,6 +7,9 @@
 
 namespace prep {
 
+// Decode the padded Y, Cb, Cr strips from pil::decode_jpeg into packed RGB.
+void jpeg420_rgb(const uint8_t* src, uint8_t* rgb, int w, int h, int pitch, cudaStream_t stream);
+
 // One pass of Pillow's 8bpc LANCZOS resampling (fixed point, 22 fractional bits) on packed RGB.
 // Horizontal: out[y][xx] from in[y + row_offset][...] for y < rows.  Vertical: out[yy][x] over all columns.
 void lanczos_h(const uint8_t* in, int in_w, uint8_t* out, int out_w, int rows, int row_offset, int ksize, const int* bounds,
@@ -33,6 +36,7 @@ struct CropBox {
 void resize_tables(int src_w, int src_h, int dst_w, int dst_h, int* area2, int* tab);  // tab: 3*dst_w + 3*dst_h ints
 // All boxes at once: crops[] <- perspective crops, then out[] <- resized + normalized lines (padding untouched).
 void perspective_crops(const uint8_t* rgb, int w, int h, const CropBox* boxes, int n, long long total_pix, uint8_t* crops, cudaStream_t s);
+void fill_canvas(float* dst, size_t count, float value, cudaStream_t s);
 void resize_crops(const uint8_t* crops, const CropBox* boxes, const int* tabs, int n, long long total_opix, float* out, cudaStream_t s);
 
 // CLIP input (OpenClipVisualEncoder.transform with mean = std = 0.5): out[i] = float32(rgb[i]) / 255 * 2 - 1, each

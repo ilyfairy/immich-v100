@@ -1,5 +1,5 @@
 """End-to-end check against Immich's own output: e2e.py <set> [--res N] [--repeat N]
-Runs build/ocr.exe on testdata/<set>/, compares with testdata/ref/<set>.json: per image exact text-list equality,
+Runs the built OCR tool on testdata/<set>/, compares with testdata/ref/<set>.json: per image exact text-list equality,
 line-level matches (multiset), detection box count / max coordinate difference."""
 import argparse
 import collections
@@ -20,7 +20,9 @@ def main():
     ap.add_argument("--extra", nargs="*", default=[])
     args = ap.parse_args()
     out = root / "out" / f"e2e_{args.set}.json"
-    r = subprocess.run([str(root / "run.cmd"), "ocr", str(root / "models"), str(out), str(root / "testdata" / args.set),
+    out.parent.mkdir(parents=True, exist_ok=True)
+    command = [root / "run.cmd", "ocr"] if sys.platform == "win32" else [root / "build" / "ocr"]
+    r = subprocess.run([*command, str(root / "models"), str(out), str(root / "testdata" / args.set),
                         "--res", str(args.res), "--repeat", str(args.repeat)] + [f"--{e}" for e in args.extra], capture_output=True, text=True, encoding="utf-8")
     print(r.stdout.strip())
     if r.returncode:

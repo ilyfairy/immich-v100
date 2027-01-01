@@ -65,7 +65,7 @@ void nchw_f32_to_nhwc(const float* x, void* y, bool half, int N, int C, int H, i
 // row-wise LayerNorm over the last dim (eps, gamma/beta fp32), storage half or float
 void layernorm(const void* x, void* y, bool half, int64_t rows, int cols, float eps, const float* gamma, const float* beta, cudaStream_t s);
 // fp32 layernorm writing [hi4 | lo4] fp16 units (cols % 4 == 0) for a cg::kGemmSplit consumer; *flag = 1 on fp16 overflow
-void layernorm_split(const float* x, void* y, int64_t rows, int cols, float eps, const float* gamma, const float* beta, int* flag, cudaStream_t s);
+void layernorm_split(const float* x, void* y, int64_t rows, int cols, float eps, const float* gamma, const float* beta, int* flag, cudaStream_t s, bool packed);
 // per row: argmax (first max) of x and its softmax probability 1/sum(exp(x - max)); replaces softmax + argmax
 void softmax_argmax(const void* x, bool half, int64_t rows, int64_t cols, int* idx, float* prob, cudaStream_t s);
 // merge of per-slice partials [part][row] (max, sum of exp(v - max), first argmax) in column order: the same

@@ -138,8 +138,47 @@ __global__ void layernorm_k(const void* x, void* y, bool half, int64_t rows, int
   for (int i = threadIdx.x; i < cols; i += 32) st(y, half, base + i, (ld(x, half, base + i) - mean) * inv * g[i] + b[i]);
 }
 
+// One warp per SigLIP token. Hold all 1152 values in registers across both reductions
+// so the variance and affine transform never re-read the activation from global memory.
+__global__ void layernorm_packed_1152_k(const float4* x, __half2* out, int64_t rows, float eps, const float4* g, const float4* b, int* flag) {
+  const int64_t row = blockIdx.x * static_cast<int64_t>(blockDim.y) + threadIdx.y;
+  if (row >= rows) return;
+  constexpr int cols = 1152;
+  float4 v[9];
+  float s = 0.f;
+#pragma unroll
+  for (int j = 0; j < 9; ++j) {
+    const float4 q = x[row * (cols / 4) + threadIdx.x + j * 32];
+    v[j] = q;
+    s += (q.x + q.y) + (q.z + q.w);
+  }
+  const float m = warp_sum(s) / cols;
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 9; ++j) {
+    float4& q = v[j];
+    q.x -= m; q.y -= m; q.z -= m; q.w -= m;
+    ss += (q.x * q.x + q.y * q.y) + (q.z * q.z + q.w * q.w);
+  }
+  const float inv = 1.f / sqrtf(warp_sum(ss) / cols + eps);
+  float peak = 0.f;
+#pragma unroll
+  for (int j = 0; j < 9; ++j) {
+    const int i = threadIdx.x + j * 32;
+    const float4 a = g[i], c = b[i], q = v[j];
+    const float x0 = q.x * inv * a.x + c.x, x1 = q.y * inv * a.y + c.y;
+    const float x2 = q.z * inv * a.z + c.z, x3 = q.w * inv * a.w + c.w;
+    peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
+    const int64_t k = row * (cols / 2) + i * 2;
+    out[k] = __floats2half2_rn(x0, x1);
+    out[k + 1] = __floats2half2_rn(x2, x3);
+  }
+  if (peak > 65000.f && flag) *flag = 1;
+}
+
 // layernorm_k (fp32, same sums and per-element expression) writing each group of 4 columns as a tc2 [hi4 | lo4]
-// fp16 unit (the A operand of a pre-split GEMM) and flagging values outside the fp16 range
+// fp16 unit, or contiguous FP16 for a packed GEMM. Both check the input range before conversion.
+template <bool Packed>
 __global__ void layernorm_split_k(const float* x, uint4* y, int64_t rows, int cols, float eps, const float* g, const float* b, int* flag) {
   int64_t row = blockIdx.x * static_cast<int64_t>(blockDim.y) + threadIdx.y;
   if (row >= rows) return;
@@ -167,7 +206,10 @@ __global__ void layernorm_split_k(const float* x, uint4* y, int64_t rows, int co
       ll[e] = __float2half_rn(o[e] - __half2float(hh[e]));
     }
     auto p2 = [](__half a, __half c) { return static_cast<unsigned>(__half_as_ushort(a)) | (static_cast<unsigned>(__half_as_ushort(c)) << 16); };
-    y[row * (cols / 4) + u] = make_uint4(p2(hh[0], hh[1]), p2(hh[2], hh[3]), p2(ll[0], ll[1]), p2(ll[2], ll[3]));
+    if constexpr (Packed)
+      reinterpret_cast<uint2*>(y)[row * (cols / 4) + u] = make_uint2(p2(hh[0], hh[1]), p2(hh[2], hh[3]));
+    else
+      y[row * (cols / 4) + u] = make_uint4(p2(hh[0], hh[1]), p2(hh[2], hh[3]), p2(ll[0], ll[1]), p2(ll[2], ll[3]));
   }
   if (amax > 65000.f && flag) *flag = 1;
 }
@@ -521,9 +563,15 @@ void layernorm(const void* x, void* y, bool half, int64_t rows, int cols, float 
   if (rows) layernorm_k<<<static_cast<unsigned>((rows + 7) / 8), blk, 0, s>>>(x, y, half, rows, cols, eps, g, b);
 }
 
-void layernorm_split(const float* x, void* y, int64_t rows, int cols, float eps, const float* g, const float* b, int* flag, cudaStream_t s) {
+void layernorm_split(const float* x, void* y, int64_t rows, int cols, float eps, const float* g, const float* b, int* flag, cudaStream_t s, bool packed) {
+  if (!rows) return;
   dim3 blk(32, 8);
-  if (rows) layernorm_split_k<<<static_cast<unsigned>((rows + 7) / 8), blk, 0, s>>>(x, static_cast<uint4*>(y), rows, cols, eps, g, b, flag);
+  const unsigned grid = static_cast<unsigned>((rows + 7) / 8);
+  if (packed && cols == 1152) {
+    layernorm_packed_1152_k<<<static_cast<unsigned>((rows + 3) / 4), dim3(32, 4), 0, s>>>(reinterpret_cast<const float4*>(x),
+        static_cast<__half2*>(y), rows, eps, reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(b), flag);
+  } else if (packed) layernorm_split_k<true><<<grid, blk, 0, s>>>(x, static_cast<uint4*>(y), rows, cols, eps, g, b, flag);
+  else layernorm_split_k<false><<<grid, blk, 0, s>>>(x, static_cast<uint4*>(y), rows, cols, eps, g, b, flag);
 }
 
 __device__ __forceinline__ unsigned pk2(__half a, __half c) {

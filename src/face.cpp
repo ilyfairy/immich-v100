@@ -99,6 +99,10 @@ Face::Face(const std::string& models_dir) : models_(models_dir) {
     const auto& hs = j.at("head_scales");
     for (int l = 0; l < 3; ++l) head_scale_[l] = hs.at(l).get<float>();
   }
+  {
+    std::ifstream f(models_ + "/facerec.json");
+    embedding_norm_floor_ = nlohmann::json::parse(f).value("embedding_norm_floor", 0.f);
+  }
   det_ = make("facedet", true, {1, 3, kDetSize, kDetSize});
   // every batch size up front (cached tuning: well under a second each), then the fp32 copies of the weights the
   // tensor-core kernels only read through their fp16 split are freed (an FP32 fallback engine reads them back)
@@ -344,7 +348,17 @@ void Face::run_rgb(const uint8_t* rgb, int w, int h, float min_score, bool recog
       fallback_used_ = true;
     }
   }
-  for (size_t i = 0; i < nf; ++i) faces[i].embedding.assign(emb + i * kDim, emb + (i + 1) * kDim);
+  // Do this once, after any full-precision rerun. Legacy ArcFace returns raw embeddings.
+  for (size_t i = 0; i < nf; ++i) {
+    auto& vec = faces[i].embedding;
+    vec.assign(emb + i * kDim, emb + (i + 1) * kDim);
+    if (embedding_norm_floor_ > 0.f) {
+      float sum = 0.f;
+      for (float v : vec) sum += v * v;
+      const float norm = std::max(std::sqrt(sum), embedding_norm_floor_);
+      for (float& v : vec) v /= norm;
+    }
+  }
   if (t) t->rec = ms_since(t3);
 }
 
